@@ -142,3 +142,34 @@ def test_password_reset_configuration_requires_sender_and_trusted_origin():
             PASSWORD_RESET_RESEND_API_KEY="test-key",
             FRONTEND_URL="http://anfinity.example.com",
         )
+
+
+@pytest.mark.asyncio
+async def test_recovery_limiter_uses_ip_and_fixed_redis_window(monkeypatch):
+    from app.middleware import rate_limit
+
+    redis = SimpleNamespace(eval=AsyncMock(side_effect=[1, 5, 6]))
+    monkeypatch.setattr(rate_limit.rate_limiter, "redis_client", redis)
+    monkeypatch.setattr(rate_limit.rate_limiter, "use_redis", True)
+    path = "/auth/forgot-password"
+    assert await rate_limit.recovery_request_allowed("192.0.2.1", path) is True
+    assert await rate_limit.recovery_request_allowed("192.0.2.1", path) is True
+    assert await rate_limit.recovery_request_allowed("192.0.2.1", path) is False
+    redis.eval.assert_awaited_with(
+        rate_limit.RECOVERY_COUNTER_SCRIPT, 1,
+        "rate_limit:recovery:/auth/forgot-password:192.0.2.1", 60,
+    )
+
+
+@pytest.mark.asyncio
+async def test_production_recovery_rate_limit_fails_closed(monkeypatch):
+    from app.middleware import rate_limit
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(rate_limit.rate_limiter, "use_redis", False)
+    assert await rate_limit.recovery_request_allowed("192.0.2.1", "/auth/reset-password") is None
+
+    redis = SimpleNamespace(eval=AsyncMock(side_effect=ConnectionError("offline")))
+    monkeypatch.setattr(rate_limit.rate_limiter, "redis_client", redis)
+    monkeypatch.setattr(rate_limit.rate_limiter, "use_redis", True)
+    assert await rate_limit.recovery_request_allowed("192.0.2.1", "/auth/reset-password") is None
