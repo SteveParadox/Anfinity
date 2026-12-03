@@ -182,6 +182,12 @@ sign in through Google. The API accepts reset requests with a generic response
 and limits email delivery to once per account per minute. A new link replaces
 the previous link, and completing a reset revokes existing API sessions.
 
+Both recovery endpoints have independent limits of five requests per client
+IP per 60-second window, backed by Redis. Production recovery returns HTTP 503
+if Redis protection is unavailable; local development uses a bounded in-memory
+fallback. Configure the ASGI server to trust forwarded client addresses only
+from known reverse proxies. Monitor Redis and Resend before enabling recovery.
+
 ### Docker Compose Production
 
 ```yaml
