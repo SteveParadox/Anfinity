@@ -24,7 +24,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useProductSettings } from '../hooks/useProductSettings';
 import { useTheme } from '../hooks/useTheme';
 import { formatPlanLabel } from '../lib/productModel';
-import type { ProductUserSettings, ProductWorkspaceSettings } from '../lib/api';
+import type { DeepPartial, ProductUserSettings, ProductWorkspaceSettings } from '../lib/api';
 import type { User } from '../types';
 
 type SectionId =
@@ -86,6 +86,22 @@ function clone<T>(value: T | null | undefined): T | null {
 
 function isEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// Settings are section objects with leaf values. Send only changed leaves so
+// concurrent edits to unrelated fields are not overwritten by a stale draft.
+function changedSettings<T extends object>(draft: T, baseline: T): DeepPartial<T> {
+  const previous = baseline as Record<string, Record<string, unknown>>;
+  const patch: Record<string, Record<string, unknown>> = {};
+  for (const [section, values] of Object.entries(draft)) {
+    const changed = Object.fromEntries(
+      Object.entries(values as Record<string, unknown>).filter(
+        ([key, value]) => !isEqual(value, previous[section]?.[key]),
+      ),
+    );
+    if (Object.keys(changed).length) patch[section] = changed;
+  }
+  return patch as DeepPartial<T>;
 }
 
 function withoutManagedTheme(settings: ProductUserSettings): ProductUserSettings {
@@ -394,16 +410,12 @@ export function SettingsView({ user }: SettingsViewProps) {
   async function saveChanges() {
     if (userDirty && draftUser && userSettingsResponse) {
       const baseline = withoutManagedTheme(userSettingsResponse.settings);
-      const patch = Object.fromEntries(
-        Object.entries(withoutManagedTheme(draftUser)).filter(([key, value]) =>
-          !isEqual(value, baseline[key as keyof ProductUserSettings]),
-        ),
-      );
-      if ('appearance' in patch) patch.appearance = { density: draftUser.appearance.density };
+      const patch = changedSettings(withoutManagedTheme(draftUser), baseline);
       await updateUserSettings(patch);
     }
-    if (workspaceDirty && draftWorkspace && currentWorkspaceId && canUpdateWorkspace) {
-      await updateWorkspaceSettings(draftWorkspace);
+    if (workspaceDirty && draftWorkspace && currentWorkspaceId && canUpdateWorkspace
+        && workspaceSettingsResponse?.workspace_id === currentWorkspaceId) {
+      await updateWorkspaceSettings(changedSettings(draftWorkspace, workspaceSettingsResponse.settings));
     }
   }
 
