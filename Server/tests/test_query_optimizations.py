@@ -787,3 +787,26 @@ def test_answers_feedback_returns_clear_error_when_feedback_table_is_missing():
                 raise AssertionError("Expected feedback submit to fail clearly when schema is missing")
 
     asyncio.run(_run())
+
+
+def test_note_semantic_evidence_preserves_generation_contract():
+    note_id = uuid4()
+    result = SemanticSearchResult(
+        chunk_id=note_id, document_id=note_id,
+        document_title='Protocol design', content='TLS authenticates servers using certificates.',
+        source_kind='note', source_type='markdown', chunk_index=0,
+        created_at=datetime.now(timezone.utc), interaction_count=0,
+        similarity_score=0.92, final_score=0.31, token_count=8,
+        context_before='Security notes',
+        metadata={'citation_label': 'Protocol design', 'note_id': str(note_id)},
+    )
+    chunks, sources = query_api._semantic_results_to_answer_chunks([result])
+    assert chunks[0].text == result.content
+    assert chunks[0].similarity == 0.92
+    assert chunks[0].metadata['source_kind'] == 'note'
+    assert chunks[0].metadata['note_id'] == str(note_id)
+    assert chunks[0].metadata['citation_label'] == 'Protocol design'
+    assert chunks[0].context_before == 'Security notes'
+    assert chunks[0].token_count == 8
+    assert sources[0].source_kind == 'note'
+    assert sources[0].document_id == str(note_id)

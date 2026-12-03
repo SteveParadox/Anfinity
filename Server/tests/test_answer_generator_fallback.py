@@ -248,6 +248,29 @@ class AnswerGeneratorFallbackTests(unittest.TestCase):
         self.assertEqual(result.metadata["fallback_reason"], "extractive_grounded_fallback")
         self.assertEqual(result.metadata["llm_error"], "RuntimeError")
 
+    def test_note_only_answer_generation_preserves_note_citation(self):
+        module = self._load_answer_generator_module()
+        generator = module.AnswerGenerator()
+
+        async def fail_llm(*args, **kwargs):
+            raise RuntimeError("provider unavailable")
+
+        generator._call_llm = fail_llm
+        note = module.RetrievedChunk(
+            chunk_id="note-1", document_id="note-1", similarity=0.95,
+            text="TLS authenticates servers using digital certificates. TLS encrypts network traffic to protect confidentiality and integrity.",
+            source_type="note", chunk_index=0, document_title="TLS protocol notes",
+            token_count=22, metadata={"source_kind": "note"},
+        )
+        result = asyncio.run(generator.generate(
+            query="How does TLS protect network traffic?", chunks=[note],
+            include_citations=True, top_k=1,
+        ))
+        self.assertGreater(result.confidence_score, 0)
+        self.assertTrue(result.citations)
+        self.assertEqual(result.citations[0].document_id, "note-1")
+        self.assertIn("TLS", result.answer_text)
+
     def test_ollama_generate_uses_structured_timeout_and_payload_model(self):
         answer_module = self._load_answer_generator_module()
         captured = {}

@@ -410,8 +410,7 @@ def _semantic_results_to_answer_chunks(results: List[Any]) -> tuple[List[AnswerR
             continue
 
         similarity = float(
-            getattr(result, "final_score", 0.0)
-            or getattr(result, "similarity_score", 0.0)
+            getattr(result, "similarity_score", 0.0)
             or 0.0
         )
         preview = (
@@ -419,6 +418,7 @@ def _semantic_results_to_answer_chunks(results: List[Any]) -> tuple[List[AnswerR
             or text[:400] + ("..." if len(text) > 400 else "")
         )
         metadata = {
+            **dict(getattr(result, "metadata", None) or {}),
             "semantic_result": True,
             "source_kind": str(getattr(result, "source_kind", "note")),
             "tags": list(getattr(result, "tags", []) or []),
@@ -437,7 +437,9 @@ def _semantic_results_to_answer_chunks(results: List[Any]) -> tuple[List[AnswerR
                 source_type=str(getattr(result, "source_type", "note")),
                 chunk_index=int(getattr(result, "chunk_index", 0) or 0),
                 document_title=str(getattr(result, "document_title", "") or "Untitled"),
-                token_count=max(len(text.split()), 0),
+                token_count=int(getattr(result, "token_count", 0) or len(text.split())),
+                context_before=getattr(result, "context_before", None),
+                context_after=getattr(result, "context_after", None),
                 metadata=metadata,
             )
         )
