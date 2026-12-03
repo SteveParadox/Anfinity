@@ -14,6 +14,14 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
+RECOVERY_PATHS = frozenset({"/auth/forgot-password", "/auth/reset-password"})
+RECOVERY_REQUEST_LIMIT = 5
+RECOVERY_WINDOW_SECONDS = 60
+RECOVERY_COUNTER_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return count
+"""
 
 
 def is_rate_limit_exempt_path(path: str) -> bool:
@@ -151,6 +159,38 @@ rate_limiter = RateLimiter(
 )
 
 
+# Separate, bounded development fallback; production recovery must have Redis.
+recovery_limiter = RateLimiter(
+    max_requests=RECOVERY_REQUEST_LIMIT,
+    window_seconds=RECOVERY_WINDOW_SECONDS,
+)
+
+
+async def recovery_request_allowed(client_ip: str, path: str) -> Optional[bool]:
+    """Return None when distributed recovery protection is unavailable."""
+    key = f"rate_limit:recovery:{path}:{client_ip}"
+    if rate_limiter.use_redis and rate_limiter.redis_client is not None:
+        try:
+            count = await rate_limiter.redis_client.eval(
+                RECOVERY_COUNTER_SCRIPT, 1, key, RECOVERY_WINDOW_SECONDS,
+            )
+            return int(count) <= RECOVERY_REQUEST_LIMIT
+        except Exception:
+            logger.warning("Password recovery rate limiter unavailable")
+    if settings.ENVIRONMENT != "development":
+        return None
+    # Cap memory even when requests arrive from many distinct addresses.
+    if len(recovery_limiter.requests) >= 10000 and key not in recovery_limiter.requests:
+        now = time.time()
+        recovery_limiter.requests = {
+            k: recent for k, values in recovery_limiter.requests.items()
+            if (recent := [t for t in values if now - t < RECOVERY_WINDOW_SECONDS])
+        }
+        if len(recovery_limiter.requests) >= 10000:
+            return False
+    return recovery_limiter._is_allowed_memory(key)
+
+
 class RateLimitMiddleware:
     """Middleware for rate limiting."""
 
@@ -165,6 +205,29 @@ class RateLimitMiddleware:
         path = scope.get("path", "")
         client = scope.get("client")
         client_ip = client[0] if client else "unknown"
+
+        # Public recovery endpoints must never accept an arbitrary X-API-Key
+        # as their rate-limit identity or inherit the general fail-open policy.
+        if (
+            settings.PASSWORD_RESET_ENABLED
+            and scope.get("method") == "POST"
+            and path.rstrip("/") in RECOVERY_PATHS
+        ):
+            allowed = await recovery_request_allowed(client_ip, path.rstrip("/"))
+            if allowed is not True:
+                code = 503 if allowed is None else 429
+                response = JSONResponse(
+                    status_code=code,
+                    content={"error": {
+                        "code": "RECOVERY_UNAVAILABLE" if allowed is None else "RATE_LIMIT_EXCEEDED",
+                        "message": "Password recovery is temporarily unavailable." if allowed is None else "Rate limit exceeded",
+                    }},
+                    headers={"Retry-After": str(RECOVERY_WINDOW_SECONDS), "Cache-Control": "no-store"},
+                )
+                await response(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+            return
 
         if should_skip_rate_limit(path=path, client_ip=client_ip):
             await self.app(scope, receive, send)
