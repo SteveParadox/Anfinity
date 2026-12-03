@@ -176,7 +176,8 @@ class ErrorResponse(JSONResponse):
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """Handle request validation errors."""
-    logger.warning(f"Validation error on {request.method} {request.url.path}: {exc}")
+    # Pydantic exceptions include input values, including passwords and reset tokens.
+    logger.warning("Validation error on %s %s (%d errors)", request.method, request.url.path, len(exc.errors()))
     return ErrorResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail="Request validation failed",
