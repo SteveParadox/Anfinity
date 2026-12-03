@@ -28,6 +28,7 @@ export default function PasswordRecoveryPage({ reset = false }: { reset?: boolea
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting || invalidLink || message) return;
     setError('');
     if (reset && password !== confirmation) {
       setError('The passwords do not match.');
