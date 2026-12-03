@@ -1555,6 +1555,7 @@ class ApiClient {
   async updateMySettings(settings: DeepPartial<ProductUserSettings>): Promise<UserSettingsResponse> {
     return this.request('/settings/me', {
       method: 'PATCH',
+      retries: false,
       body: JSON.stringify({ settings }),
     });
   }
@@ -1562,6 +1563,7 @@ class ApiClient {
   async resetMySettings(): Promise<UserSettingsResponse> {
     return this.request('/settings/me/reset', {
       method: 'POST',
+      retries: false,
     });
   }
 
@@ -1575,6 +1577,7 @@ class ApiClient {
   ): Promise<WorkspaceSettingsResponse> {
     return this.request(`/settings/workspaces/${workspaceId}`, {
       method: 'PATCH',
+      retries: false,
       body: JSON.stringify({ settings }),
     });
   }
@@ -1582,6 +1585,7 @@ class ApiClient {
   async resetWorkspaceSettings(workspaceId: string): Promise<WorkspaceSettingsResponse> {
     return this.request(`/settings/workspaces/${workspaceId}/reset`, {
       method: 'POST',
+      retries: false,
     });
   }
 
