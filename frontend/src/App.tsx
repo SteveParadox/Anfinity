@@ -189,7 +189,7 @@ function formatViewLabel(view: View): string {
 function App() {
   const navigate   = useNavigate();
   const { user: contextUser, logout, isLoading: authLoading, currentWorkspaceId, hasPermission } = useAuth();
-  const { user: shellSettings, updateUserSettings } = useProductSettings(currentWorkspaceId, Boolean(contextUser));
+  const { user: shellSettings, updateUserSettings } = useProductSettings();
 
   const themeChoice = useMemo<ThemeChoice | undefined>(
     () => parseThemeChoice(shellSettings?.settings?.appearance?.theme),
@@ -230,6 +230,7 @@ function App() {
     } else {
       delete root.dataset.density;
     }
+    return () => { delete root.dataset.density; };
   }, [shellSettings?.settings?.appearance?.density]);
 
   useEffect(() => {
@@ -266,17 +267,10 @@ function App() {
   }, [contextUser, currentWorkspaceId]);
 
   const handleThemeChoiceChange = useCallback((choice: ThemeChoice) => {
-    const currentAppearance = shellSettings?.settings?.appearance ?? {};
-
-    void updateUserSettings({
-      appearance: {
-        ...currentAppearance,
-        theme: choice,
-      },
-    }).catch((error) => {
+    void updateUserSettings({ appearance: { theme: choice } }).catch((error) => {
       console.error('Failed to save theme preference', error);
     });
-  }, [shellSettings?.settings?.appearance, updateUserSettings]);
+  }, [updateUserSettings]);
 
   const handleLogout = useCallback(async () => {
     try {

@@ -276,6 +276,10 @@ class User(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email = Column(String(255), unique=True, nullable=False, index=True)
     hashed_password = Column(String(255), nullable=True)
+    password_reset_digest = Column(String(64), unique=True)
+    password_reset_expires_at = Column(DateTime(timezone=True))
+    password_reset_requested_at = Column(DateTime(timezone=True))
+    session_version = Column(String(32))
     full_name = Column(String(255), nullable=True)
     
     # OAuth providers

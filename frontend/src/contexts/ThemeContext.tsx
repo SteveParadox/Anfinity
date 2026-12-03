@@ -155,18 +155,8 @@ export function ThemeContextProvider({
   }, []);
 
   const toggleMode = useCallback(() => {
-    setChoiceState((currentChoice) => {
-      const currentMode: ThemeMode =
-        currentChoice === 'system' ? systemTheme : currentChoice;
-
-      const nextChoice: ThemeChoice =
-        currentMode === 'dark' ? 'light' : 'dark';
-
-      onChoiceChange?.(nextChoice);
-
-      return nextChoice;
-    });
-  }, [onChoiceChange, systemTheme]);
+    setChoice(mode === 'dark' ? 'light' : 'dark');
+  }, [mode, setChoice]);
 
   const value = useMemo<ThemeContextType>(
     () => ({

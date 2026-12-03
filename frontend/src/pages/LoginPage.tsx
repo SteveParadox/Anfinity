@@ -182,6 +182,12 @@ export function LoginPage() {
                 )}
               </div>
 
+              <div style={{ textAlign: 'right' }}>
+                <Link to="/forgot-password" state={{ email: formData.email }} className="signup-link">
+                  Forgot password?
+                </Link>
+              </div>
+
               {/* Submit */}
               <button type="submit" className="submit-btn" disabled={isLoading}>
                 {isLoading ? (

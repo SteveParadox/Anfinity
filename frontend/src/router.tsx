@@ -6,11 +6,13 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { lazy, Suspense } from 'react';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
+import { ProductSettingsProvider } from '@/contexts/ProductSettingsProvider';
 import { EventsProvider } from '@/contexts/EventsContext';
 import { PrivateRoute } from '@/components/PrivateRoute';
 import { api } from '@/lib/api';
 
 const App = lazy(() => import('@/App'));
+const PasswordRecoveryPage = lazy(() => import('@/pages/PasswordRecoveryPage'));
 const LoginPage = lazy(() => import('@/pages/LoginPage').then((module) => ({ default: module.LoginPage })));
 const RegisterPage = lazy(() => import('@/pages/RegisterPage').then((module) => ({ default: module.RegisterPage })));
 const GoogleAuthCallbackPage = lazy(() =>
@@ -55,6 +57,8 @@ function InnerRouter() {
         <Routes>
           {/* Public Routes */}
 <Route path="/login" element={<LoginPage />} />
+          <Route path="/forgot-password" element={<PasswordRecoveryPage key="forgot" />} />
+          <Route path="/reset-password" element={<PasswordRecoveryPage key="reset" reset />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/auth/callback" element={<GoogleAuthCallbackPage />} />
           <Route path="/auth/google/callback" element={<GoogleAuthCallbackPage />} />
@@ -80,7 +84,11 @@ function InnerRouter() {
             path="/*"
             element={
               <PrivateRoute>
-                <App />
+                {user && (
+                  <ProductSettingsProvider key={user.id} userId={user.id} workspaceId={currentWorkspaceId}>
+                    <App />
+                  </ProductSettingsProvider>
+                )}
               </PrivateRoute>
             }
           />

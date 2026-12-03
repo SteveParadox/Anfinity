@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
 import {
@@ -68,7 +69,7 @@ const sections: Array<{
   icon: typeof Settings2;
   keywords: string;
 }> = [
-  { id: 'account', label: 'Account', icon: ShieldCheck, keywords: 'profile account user plan' },
+  { id: 'account', label: 'Account', icon: ShieldCheck, keywords: 'profile account user plan security password recovery' },
   { id: 'ai-search', label: 'AI & Search', icon: Bot, keywords: 'ask past self rag source cards similarity semantic search' },
   { id: 'notes', label: 'Notes', icon: Sparkles, keywords: 'capture auto tagging summary suggestions decay notes' },
   { id: 'collaboration', label: 'Collaboration', icon: Users, keywords: 'presence cursors invites comments mentions' },
@@ -326,11 +327,12 @@ export function SettingsView({ user }: SettingsViewProps) {
     loading,
     saving,
     error,
+    reload,
     savedAt,
     updateUserSettings,
     updateWorkspaceSettings,
     resetUserSettings,
-  } = useProductSettings(currentWorkspaceId);
+  } = useProductSettings();
 
   const [activeSection, setActiveSection] = useState<SectionId>('ai-search');
   const [query, setQuery] = useState('');
@@ -338,27 +340,15 @@ export function SettingsView({ user }: SettingsViewProps) {
   const [draftWorkspace, setDraftWorkspace] = useState<ProductWorkspaceSettings | null>(null);
   const [resetConfirmation, setResetConfirmation] = useState<{ scope: 'user' | 'workspace'; section: SectionId } | null>(null);
 
+  const personalSettings = userSettingsResponse?.settings;
+  const personalSettingsKey = personalSettings ? JSON.stringify(withoutManagedTheme(personalSettings)) : null;
   useEffect(() => {
-    setDraftUser(clone(userSettingsResponse?.settings));
-  }, [userSettingsResponse?.settings]);
+    setDraftUser(personalSettingsKey ? JSON.parse(personalSettingsKey) : null);
+  }, [personalSettingsKey]);
 
   useEffect(() => {
     setDraftWorkspace(clone(workspaceSettingsResponse?.settings));
   }, [workspaceSettingsResponse?.settings]);
-
-  useEffect(() => {
-    setDraftUser((current) =>
-      current
-        ? {
-            ...current,
-            appearance: {
-              ...current.appearance,
-              theme: choice,
-            },
-          }
-        : current,
-    );
-  }, [choice]);
 
   const filteredSections = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -402,11 +392,17 @@ export function SettingsView({ user }: SettingsViewProps) {
   };
 
   async function saveChanges() {
-    if (!draftUser || !draftWorkspace) return;
-    if (userDirty) {
-      await updateUserSettings(draftUser);
+    if (userDirty && draftUser && userSettingsResponse) {
+      const baseline = withoutManagedTheme(userSettingsResponse.settings);
+      const patch = Object.fromEntries(
+        Object.entries(withoutManagedTheme(draftUser)).filter(([key, value]) =>
+          !isEqual(value, baseline[key as keyof ProductUserSettings]),
+        ),
+      );
+      if ('appearance' in patch) patch.appearance = { density: draftUser.appearance.density };
+      await updateUserSettings(patch);
     }
-    if (workspaceDirty && currentWorkspaceId && canUpdateWorkspace) {
+    if (workspaceDirty && draftWorkspace && currentWorkspaceId && canUpdateWorkspace) {
       await updateWorkspaceSettings(draftWorkspace);
     }
   }
@@ -461,6 +457,15 @@ export function SettingsView({ user }: SettingsViewProps) {
 
   const savedMessage = savedAt ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : null;
 
+  if (!loading && !draftUser && error) {
+    return (
+      <div style={containerStyle()}>
+        <Banner tone="error">{error}</Banner>
+        <button type="button" onClick={reload} style={actionButtonStyle('ghost')}>Try again</button>
+      </div>
+    );
+  }
+
   if (loading || !draftUser) {
     return (
       <div style={containerStyle()}>
@@ -486,10 +491,10 @@ export function SettingsView({ user }: SettingsViewProps) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           {savedMessage && !hasChanges && <span style={{ color: TT.ok, fontSize: 11 }}>{savedMessage}</span>}
           {hasChanges && <span style={{ color: TT.warn, fontSize: 11 }}>Unsaved changes</span>}
-          <button type="button" onClick={resetVisibleScope} disabled={saving} style={actionButtonStyle('ghost')}>
+          <button type="button" onClick={() => void resetVisibleScope().catch(() => undefined)} disabled={saving} style={actionButtonStyle('ghost')}>
             <RotateCcw size={13} /> Reset defaults
           </button>
-          <button type="button" onClick={saveChanges} disabled={!hasChanges || saving} style={actionButtonStyle('primary')}>
+          <button type="button" onClick={() => void saveChanges().catch(() => undefined)} disabled={!hasChanges || saving} style={actionButtonStyle('primary')}>
             {saving ? <RefreshCw size={13} /> : <Save size={13} />}
             {saving ? 'Saving' : 'Save'}
           </button>
@@ -555,6 +560,9 @@ export function SettingsView({ user }: SettingsViewProps) {
               <InfoRow label="Name" value={user.full_name || user.name || 'Unnamed user'} />
               <InfoRow label="Email" value={user.email} />
               <InfoRow label="Plan" value={formatPlanLabel(user.plan)} />
+              <Link to="/forgot-password" state={{ email: user.email }} className="text-sm underline">
+                Request a password reset
+              </Link>
             </FieldGroup>
           )}
 
@@ -665,7 +673,7 @@ export function SettingsView({ user }: SettingsViewProps) {
             </FieldGroup>
           )}
 
-          {activeSection === 'integrations' && draftWorkspace && (
+          {activeSection === 'integrations' && draftWorkspace?.integrations && (
             <FieldGroup title="Integration Sync" description="Controls sync behavior for connected providers without exposing tokens or secrets.">
               <Toggle label="Automatic integration sync" checked={draftWorkspace.integrations.auto_sync_enabled} onChange={(value) => setWorkspaceValue('integrations', 'auto_sync_enabled', value)} disabled={workspaceDisabled} />
               <Segmented
@@ -677,14 +685,14 @@ export function SettingsView({ user }: SettingsViewProps) {
             </FieldGroup>
           )}
 
-          {activeSection === 'automations' && draftWorkspace && (
+          {activeSection === 'automations' && draftWorkspace?.automations && (
             <FieldGroup title="Automation Runtime" description="Workspace-wide switch for workflow execution and failure reporting.">
               <Toggle label="Run enabled automations" checked={draftWorkspace.automations.enabled} onChange={(value) => setWorkspaceValue('automations', 'enabled', value)} disabled={workspaceDisabled} />
               <Toggle label="Notify on automation failures" checked={draftWorkspace.automations.notify_on_failure} onChange={(value) => setWorkspaceValue('automations', 'notify_on_failure', value)} disabled={workspaceDisabled} />
             </FieldGroup>
           )}
 
-          {activeSection === 'approvals' && draftWorkspace && (
+          {activeSection === 'approvals' && draftWorkspace?.approvals && (
             <FieldGroup title="Approval Defaults" description="Defaults applied to note review workflows and their notification behavior.">
               <Toggle label="Approval workflows enabled" checked={draftWorkspace.approvals.enabled} onChange={(value) => setWorkspaceValue('approvals', 'enabled', value)} disabled={workspaceDisabled} />
               <Segmented
@@ -711,10 +719,7 @@ export function SettingsView({ user }: SettingsViewProps) {
               <Segmented
                 value={choice}
                 options={[{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' }]}
-                onChange={(value) => {
-                  setTheme(value);
-                  setUserValue('appearance', 'theme', value);
-                }}
+                onChange={setTheme}
               />
               <div style={{ color: TT.inkSubtle, fontSize: 10, lineHeight: 1.5 }}>
                 Active palette: {mode === 'light' ? 'Warm parchment light mode' : 'Cinematic dark mode'}.
