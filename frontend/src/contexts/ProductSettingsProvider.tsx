@@ -34,7 +34,8 @@ function useSettingsResource<T>(scope: string | null, fetchSettings: (signal?: A
     try {
       await writeQueue.current.catch(() => undefined);
       if (signal?.aborted || request.current !== id) return;
-      const data = await fetchSettings(signal);
+      // Even explicit reloads must bypass the shared GET response cache.
+      const data = await fetchSettings(signal ?? new AbortController().signal);
       if (!signal?.aborted && request.current === id) {
         setState((prev) => ({ ...prev, data, loading: false }));
       }
