@@ -894,6 +894,22 @@ class ApiClient {
     });
   }
 
+  async requestPasswordReset(email: string): Promise<{ message: string }> {
+    return this.request('/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+      retries: false,
+    });
+  }
+
+  async resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
+    return this.request('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, new_password: newPassword }),
+      retries: false,
+    });
+  }
+
   async getGoogleAuthUrl(redirectPath?: string): Promise<{ authorization_url: string }> {
     const queryParams = new URLSearchParams();
     if (redirectPath) {
@@ -1532,13 +1548,14 @@ class ApiClient {
 
   // ==================== Settings Endpoints ====================
 
-  async getMySettings(): Promise<UserSettingsResponse> {
-    return this.request('/settings/me');
+  async getMySettings(signal?: AbortSignal): Promise<UserSettingsResponse> {
+    return this.request('/settings/me', { signal, retries: false });
   }
 
   async updateMySettings(settings: DeepPartial<ProductUserSettings>): Promise<UserSettingsResponse> {
     return this.request('/settings/me', {
       method: 'PATCH',
+      retries: false,
       body: JSON.stringify({ settings }),
     });
   }
@@ -1546,11 +1563,12 @@ class ApiClient {
   async resetMySettings(): Promise<UserSettingsResponse> {
     return this.request('/settings/me/reset', {
       method: 'POST',
+      retries: false,
     });
   }
 
-  async getWorkspaceSettings(workspaceId: string): Promise<WorkspaceSettingsResponse> {
-    return this.request(`/settings/workspaces/${workspaceId}`);
+  async getWorkspaceSettings(workspaceId: string, signal?: AbortSignal): Promise<WorkspaceSettingsResponse> {
+    return this.request(`/settings/workspaces/${workspaceId}`, { signal, retries: false });
   }
 
   async updateWorkspaceSettings(
@@ -1559,6 +1577,7 @@ class ApiClient {
   ): Promise<WorkspaceSettingsResponse> {
     return this.request(`/settings/workspaces/${workspaceId}`, {
       method: 'PATCH',
+      retries: false,
       body: JSON.stringify({ settings }),
     });
   }
@@ -1566,6 +1585,7 @@ class ApiClient {
   async resetWorkspaceSettings(workspaceId: string): Promise<WorkspaceSettingsResponse> {
     return this.request(`/settings/workspaces/${workspaceId}/reset`, {
       method: 'POST',
+      retries: false,
     });
   }
 

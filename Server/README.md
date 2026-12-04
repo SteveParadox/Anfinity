@@ -162,6 +162,32 @@ S3_BUCKET_NAME=anfinity-prod
 OPENAI_API_KEY=<openai-key>
 ```
 
+### Password recovery
+
+Apply the database migration with `alembic upgrade head` from `Server/` before
+starting the updated API. Password recovery is disabled by default. To enable
+it, set these API environment variables (in `Server/.env.production` for the
+production Compose stack):
+
+| Variable | Value |
+| --- | --- |
+| `PASSWORD_RESET_ENABLED` | `true` |
+| `FRONTEND_URL` | Public Anfinity HTTPS origin, such as `https://anfinity.example.com`. Local development also accepts an HTTP loopback origin. |
+| `PASSWORD_RESET_EMAIL_FROM` | Sender address on a domain verified in Resend |
+| `PASSWORD_RESET_RESEND_API_KEY` | Resend sending API key stored as an environment secret |
+| `PASSWORD_RESET_TTL_MINUTES` | Optional. Defaults to 30 and accepts 5–60. |
+
+Recovery applies to active accounts with a password. Google-only users can
+sign in through Google. The API accepts reset requests with a generic response
+and limits email delivery to once per account per minute. A new link replaces
+the previous link, and completing a reset revokes existing API sessions.
+
+Both recovery endpoints have independent limits of five requests per client
+IP per 60-second window, backed by Redis. Production recovery returns HTTP 503
+if Redis protection is unavailable; local development uses a bounded in-memory
+fallback. Configure the ASGI server to trust forwarded client addresses only
+from known reverse proxies. Monitor Redis and Resend before enabling recovery.
+
 ### Docker Compose Production
 
 ```yaml

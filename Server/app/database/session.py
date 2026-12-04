@@ -65,6 +65,7 @@ async_engine = create_async_engine(
     # users if their cleanup path changes or fails.
     pool_reset_on_return="rollback",
     echo=settings.DEBUG,
+    hide_parameters=True,
     connect_args={"ssl": ssl_context},
 )
 
@@ -86,6 +87,7 @@ sync_engine = create_engine(
     pool_pre_ping=True,
     pool_reset_on_return="rollback",
     echo=settings.DEBUG,
+    hide_parameters=True,
     connect_args=SSL_CONNECT_ARGS,
 )
 

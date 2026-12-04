@@ -84,9 +84,14 @@ export function ThemeContextProvider({
   onChoiceChange,
 }: ThemeContextProviderProps) {
   const [choice, setChoiceState] = useState<ThemeChoice>(() => {
+    if (initialChoice !== undefined) return normalizeThemeChoice(initialChoice);
     if (typeof window !== 'undefined') {
-      const persisted = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (persisted) return normalizeThemeChoice(persisted);
+      try {
+        const persisted = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (persisted) return normalizeThemeChoice(persisted);
+      } catch {
+        // Storage may be blocked or unavailable; use the default.
+      }
     }
 
     return normalizeThemeChoice(initialChoice);
@@ -112,7 +117,11 @@ export function ThemeContextProvider({
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    window.localStorage.setItem(THEME_STORAGE_KEY, choice);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, choice);
+    } catch {
+      // A browser storage failure must not disable the application.
+    }
   }, [choice]);
 
   /**
@@ -146,27 +155,17 @@ export function ThemeContextProvider({
     if (typeof window === 'undefined') return;
 
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== THEME_STORAGE_KEY) return;
+      if (initialChoice !== undefined || event.key !== THEME_STORAGE_KEY) return;
       setChoiceState(normalizeThemeChoice(event.newValue));
     };
 
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
-  }, []);
+  }, [initialChoice]);
 
   const toggleMode = useCallback(() => {
-    setChoiceState((currentChoice) => {
-      const currentMode: ThemeMode =
-        currentChoice === 'system' ? systemTheme : currentChoice;
-
-      const nextChoice: ThemeChoice =
-        currentMode === 'dark' ? 'light' : 'dark';
-
-      onChoiceChange?.(nextChoice);
-
-      return nextChoice;
-    });
-  }, [onChoiceChange, systemTheme]);
+    setChoice(mode === 'dark' ? 'light' : 'dark');
+  }, [mode, setChoice]);
 
   const value = useMemo<ThemeContextType>(
     () => ({

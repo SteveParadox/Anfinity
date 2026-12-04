@@ -3,8 +3,9 @@ import json
 import secrets
 from dataclasses import dataclass
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -294,6 +295,10 @@ class Settings(BaseSettings):
     AUTOMATION_INTERNAL_TOKEN: Optional[str] = None
     AUTOMATION_WEBHOOK_SECRET: Optional[str] = None
     FRONTEND_URL: str = Field(default="http://localhost:5173")
+    PASSWORD_RESET_ENABLED: bool = False
+    PASSWORD_RESET_EMAIL_FROM: EmailStr | None = None
+    PASSWORD_RESET_RESEND_API_KEY: SecretStr | None = None
+    PASSWORD_RESET_TTL_MINUTES: int = Field(default=30, ge=5, le=60)
     INTEGRATIONS_OAUTH_REDIRECT_BASE_URL: Optional[str] = None
     AUTH_OAUTH_REDIRECT_BASE_URL: Optional[str] = None
     
@@ -549,6 +554,11 @@ class Settings(BaseSettings):
             return str(value)
         return _normalize_secret(value) or ""
 
+    @field_validator("PASSWORD_RESET_EMAIL_FROM", mode="before")
+    @classmethod
+    def _normalize_password_reset_sender(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
+
     @field_validator("DEBUG", mode="before")
     @classmethod
     def _normalize_debug(cls, value):
@@ -565,6 +575,32 @@ class Settings(BaseSettings):
     def __init__(self, **data):
         """Initialize settings and validate/fix OLLAMA_BASE_URL."""
         super().__init__(**data)
+
+        if self.PASSWORD_RESET_ENABLED:
+            if not (
+                self.PASSWORD_RESET_EMAIL_FROM
+                and self.PASSWORD_RESET_RESEND_API_KEY
+                and self.PASSWORD_RESET_RESEND_API_KEY.get_secret_value().strip()
+            ):
+                raise ValueError("Password reset requires a sender email and a Resend API key")
+            origin = urlsplit(self.FRONTEND_URL)
+            local_http = (
+                self.ENVIRONMENT == "development"
+                and origin.scheme == "http"
+                and origin.hostname in {"localhost", "127.0.0.1", "::1"}
+            )
+            if (
+                not origin.hostname
+                or (origin.scheme != "https" and not local_http)
+                or origin.username is not None
+                or origin.path not in {"", "/"}
+                or origin.query
+                or origin.fragment
+                or any(char.isspace() or char == "\\" for char in self.FRONTEND_URL)
+            ):
+                raise ValueError("Password reset requires FRONTEND_URL to be a trusted HTTPS origin")
+            # Check the port syntax before accepting the origin.
+            _ = origin.port
 
         if not self.JWT_SECRET:
             if self.ENVIRONMENT == "production":

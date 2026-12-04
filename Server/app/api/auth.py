@@ -16,6 +16,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status, Request, BackgroundTasks
 from fastapi.responses import RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +35,7 @@ from app.core.security import (
 from app.core.auth import get_current_user, get_current_active_user
 from app.core.audit import AuditAction, AuditRequestContext, EntityType, audit, log_audit_event
 from app.ingestion.vector_index import vector_index
+from app.core.password_recovery import issue_password_reset, reset_token_digest, send_security_email
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 security = HTTPBearer()
@@ -483,7 +485,7 @@ async def complete_google_login(
         )
 
         workspaces = await get_user_workspaces(user, db)
-        app_access_token = create_access_token(data={"sub": str(user.id), "email": user.email})
+        app_access_token = create_access_token(data={"sub": str(user.id), "email": user.email, "session_version": user.session_version})
         token_response = TokenResponse(
             access_token=app_access_token,
             token_type="bearer",
@@ -602,7 +604,7 @@ async def register(
     
     # Create access token
     access_token = create_access_token(
-        data={"sub": str(user.id), "email": user.email}
+        data={"sub": str(user.id), "email": user.email, "session_version": user.session_version}
     )
     
     return TokenResponse(
@@ -671,7 +673,7 @@ async def login(
     
     # Create access token
     access_token = create_access_token(
-        data={"sub": str(user.id), "email": user.email}
+        data={"sub": str(user.id), "email": user.email, "session_version": user.session_version}
     )
     
     return TokenResponse(
@@ -705,7 +707,7 @@ async def refresh(
     """
     # Create new access token
     access_token = create_access_token(
-        data={"sub": str(current_user.id), "email": current_user.email}
+        data={"sub": str(current_user.id), "email": current_user.email, "session_version": current_user.session_version}
     )
 
     workspaces = await get_user_workspaces(current_user, db)
@@ -774,6 +776,76 @@ async def logout(
     return {"message": "Successfully logged out"}
 
 
+class ForgotPassword(BaseModel):
+    email: EmailStr
+
+
+class ResetPassword(BaseModel):
+    token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+@router.post("/forgot-password", status_code=status.HTTP_202_ACCEPTED)
+async def forgot_password(data: ForgotPassword, background_tasks: BackgroundTasks):
+    if not settings.PASSWORD_RESET_ENABLED:
+        raise HTTPException(503, "Password recovery is unavailable.")
+    background_tasks.add_task(issue_password_reset, str(data.email))
+    return {"message": "If that email matches an account with a password, we’ll send a reset link."}
+
+
+@router.post("/reset-password")
+async def reset_password(
+    data: ResetPassword,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    if not settings.PASSWORD_RESET_ENABLED:
+        raise HTTPException(503, "Password recovery is unavailable.")
+
+    result = await db.execute(
+        select(DBUser)
+        .where(DBUser.password_reset_digest == reset_token_digest(data.token))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    user = result.scalar_one_or_none()
+    if (
+        user is None
+        or not user.is_active
+        or not user.hashed_password
+        or user.password_reset_expires_at is None
+        or user.password_reset_expires_at <= datetime.now(timezone.utc)
+    ):
+        raise HTTPException(400, "This reset link is invalid or has expired. Request a new link.")
+
+    try:
+        validate_password_strength(data.new_password)
+        user.hashed_password = await run_in_threadpool(get_password_hash, data.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    user.password_reset_digest = None
+    user.password_reset_expires_at = None
+    user.session_version = secrets.token_hex(16)
+    bind_db_user_context(db, user.id)
+    await log_audit_event(
+        db=db,
+        action=AuditAction.PASSWORD_CHANGED,
+        user_id=user.id,
+        entity_type=EntityType.USER,
+        entity_id=user.id,
+    )
+    recipient = user.email
+    await db.commit()
+    background_tasks.add_task(
+        send_security_email,
+        recipient,
+        "Your Anfinity password was reset",
+        "Your Anfinity password was reset. If you did not make this change, "
+        "request a new reset link and contact Anfinity support.",
+    )
+    return {"message": "Password reset successfully. Sign in with your new password."}
+
+
 @router.post("/change-password")
 async def change_password(
     password_data: ChangePassword,
@@ -790,6 +862,8 @@ async def change_password(
     Returns:
         Success message
     """
+    # Serialize password changes with account recovery.
+    await db.refresh(current_user, with_for_update=True)
     # Verify old password
     if not verify_password(password_data.old_password, current_user.hashed_password):
         raise HTTPException(
@@ -807,6 +881,8 @@ async def change_password(
     try:
         validate_password_strength(password_data.new_password)
         current_user.hashed_password = get_password_hash(password_data.new_password)
+        current_user.password_reset_digest = None
+        current_user.password_reset_expires_at = None
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

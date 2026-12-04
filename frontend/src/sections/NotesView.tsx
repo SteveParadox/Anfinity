@@ -818,7 +818,7 @@ export function NotesView({
   const workspaceId = currentWorkspaceId || initialSelectedWorkspace;
   const defaultWorkspaceId = workspaceId || workspaces[0]?.id || '';
   const activeWorkspace = workspaceId ? workspaces.find((workspace) => workspace.id === workspaceId) || null : null;
-  const { user: userSettings, workspace: workspaceSettings } = useProductSettings(workspaceId, Boolean(workspaceId));
+  const { user: userSettings, workspace: workspaceSettings } = useProductSettings();
   const canViewWorkspaceNotes = Boolean(workspaceId && hasPermission(workspaceId, 'notes', 'view'));
   const canCreateWorkspaceNotes = Boolean(defaultWorkspaceId && hasPermission(defaultWorkspaceId, 'notes', 'create'));
   const canGenerateOnboarding = Boolean(

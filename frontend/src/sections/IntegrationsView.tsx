@@ -175,7 +175,7 @@ function FilterButton({
 
 export function IntegrationsView() {
   const { currentWorkspaceId } = useAuth();
-  const { workspace: workspaceSettings } = useProductSettings(currentWorkspaceId, Boolean(currentWorkspaceId));
+  const { workspace: workspaceSettings } = useProductSettings();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [syncItems, setSyncItems] = useState<Record<string, SyncItem[]>>({});

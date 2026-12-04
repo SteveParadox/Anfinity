@@ -30,7 +30,7 @@ router = APIRouter(prefix="/settings", tags=["Settings"])
 # View-only workspace members do not need administrative knobs in their payload.
 # This keeps future integration/provider configuration from accidentally appearing
 # in read-only Settings screens.
-NON_ADMIN_VISIBLE_WORKSPACE_SECTIONS = frozenset({"ai_search", "notes", "collaboration"})
+NON_ADMIN_VISIBLE_WORKSPACE_SECTIONS = frozenset({"ai_search", "notes", "collaboration", "approvals"})
 
 
 def _filtered_workspace_settings(settings: Dict[str, Any], *, can_update: bool) -> Dict[str, Any]:
@@ -87,6 +87,7 @@ async def update_my_settings(
     current_user: DBUser = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserSettingsResponse:
+    await db.refresh(current_user, with_for_update=True)
     try:
         current_user.settings = apply_settings_patch(
             USER_SETTINGS_DEFAULTS,
@@ -120,6 +121,7 @@ async def reset_my_settings(
     current_user: DBUser = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserSettingsResponse:
+    await db.refresh(current_user, with_for_update=True)
     # Store previous settings for audit trail
     previous_settings = current_user.settings or {}
     
@@ -187,7 +189,7 @@ async def update_workspace_settings(
         section=WorkspaceSection.SETTINGS,
         action="update",
     )
-    workspace = await _load_workspace(workspace_id, db)
+    workspace = await _load_workspace(workspace_id, db, for_update=True)
     try:
         workspace.settings = apply_settings_patch(
             WORKSPACE_SETTINGS_DEFAULTS,
@@ -225,7 +227,7 @@ async def reset_workspace_settings(
         section=WorkspaceSection.SETTINGS,
         action="update",
     )
-    workspace = await _load_workspace(workspace_id, db)
+    workspace = await _load_workspace(workspace_id, db, for_update=True)
     
     # Store previous settings for audit trail
     previous_settings = workspace.settings or {}
@@ -244,8 +246,11 @@ async def reset_workspace_settings(
     return _workspace_response(workspace, can_update=True)
 
 
-async def _load_workspace(workspace_id: UUID, db: AsyncSession) -> Workspace:
-    result = await db.execute(select(Workspace).where(Workspace.id == workspace_id))
+async def _load_workspace(workspace_id: UUID, db: AsyncSession, *, for_update: bool = False) -> Workspace:
+    query = select(Workspace).where(Workspace.id == workspace_id)
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    result = await db.execute(query)
     workspace = result.scalar_one_or_none()
     if workspace is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")

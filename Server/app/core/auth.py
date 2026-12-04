@@ -77,6 +77,15 @@ def has_required_role(user_role: WorkspaceRole, required_role: WorkspaceRole) ->
     return ROLE_HIERARCHY.get(user_role, 0) >= ROLE_HIERARCHY.get(required_role, 0)
 
 
+def _require_current_session(user: DBUser, payload: dict) -> None:
+    if payload.get("session_version") != user.session_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired. Sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: AsyncSession = Depends(get_db)
@@ -129,6 +138,7 @@ async def get_current_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="User account is disabled",
             )
+        _require_current_session(cached_user, payload)
         return cached_user
 
     result = await db.execute(
@@ -150,6 +160,7 @@ async def get_current_user(
         )
 
     bind_db_user_context(db, user.id)
+    _require_current_session(user, payload)
     session_info["current_user_object"] = user
     
     return user
@@ -233,6 +244,7 @@ async def get_websocket_user(
                 if _can_close_websocket(websocket):
                     await websocket.close(code=1008, reason="Unauthorized")
                 raise Exception("User account is disabled")
+            _require_current_session(cached_user, payload)
             return cached_user
         
         # Get user from database
@@ -252,6 +264,7 @@ async def get_websocket_user(
             raise Exception("User account is disabled")
 
         bind_db_user_context(db, user.id)
+        _require_current_session(user, payload)
         session_info["current_user_object"] = user
         return user
     except Exception as e:

@@ -111,7 +111,7 @@ export function AskPastSelf({ workspaceId, onClose }: AskPastSelfProps) {
     clearChat,
     cancelChat,
   } = useAskPastSelf(workspaceId);
-  const { user: userSettings, workspace: workspaceSettings } = useProductSettings(workspaceId);
+  const { user: userSettings, workspace: workspaceSettings } = useProductSettings();
   const [input, setInput] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
   const showSourceCards = Boolean(
