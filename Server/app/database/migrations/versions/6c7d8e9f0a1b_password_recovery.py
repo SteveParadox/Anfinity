@@ -10,11 +10,21 @@ depends_on = None
 
 
 def upgrade():
-    op.add_column("users", sa.Column("password_reset_digest", sa.String(64)))
-    op.add_column("users", sa.Column("password_reset_expires_at", sa.DateTime(timezone=True)))
-    op.add_column("users", sa.Column("password_reset_requested_at", sa.DateTime(timezone=True)))
-    op.add_column("users", sa.Column("session_version", sa.String(32)))
-    op.create_unique_constraint("uq_users_password_reset_digest", "users", ["password_reset_digest"])
+    inspector = sa.inspect(op.get_bind())
+    existing = {column["name"] for column in inspector.get_columns("users")}
+    for column in (
+        sa.Column("password_reset_digest", sa.String(64)),
+        sa.Column("password_reset_expires_at", sa.DateTime(timezone=True)),
+        sa.Column("password_reset_requested_at", sa.DateTime(timezone=True)),
+        sa.Column("session_version", sa.String(32)),
+    ):
+        if column.name not in existing:
+            op.add_column("users", column)
+    if not any(
+        constraint["column_names"] == ["password_reset_digest"]
+        for constraint in inspector.get_unique_constraints("users")
+    ):
+        op.create_unique_constraint("uq_users_password_reset_digest", "users", ["password_reset_digest"])
 
 
 def downgrade():

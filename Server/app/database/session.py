@@ -54,6 +54,18 @@ def _to_sync_database_url(url: str) -> str:
 ASYNC_DATABASE_URL = _to_async_database_url(settings.DATABASE_URL)
 SYNC_DATABASE_URL = _to_sync_database_url(settings.DATABASE_URL)
 
+# Local development PostgreSQL commonly runs without TLS. Keep certificate
+# verification for remote databases and honor an explicit local sslmode.
+_database_url = urlparse(settings.DATABASE_URL)
+_sslmode = dict(parse_qsl(_database_url.query)).get("sslmode")
+_local_development = (
+    settings.ENVIRONMENT == "development"
+    and _database_url.hostname in {"localhost", "127.0.0.1", "::1"}
+)
+if _local_development and _sslmode in {None, "disable"}:
+    ssl_context = False
+    SSL_CONNECT_ARGS = {"sslmode": "disable"}
+
 # Async engine for FastAPI
 async_engine = create_async_engine(
     ASYNC_DATABASE_URL,

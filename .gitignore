@@ -42,3 +42,8 @@ node_modules/
 __pycache__/
 .pytest_cache/
 frontend/dist/
+.local-backups/
+github-main-latest/
+github-latest/
+.venv/
+.env.production
