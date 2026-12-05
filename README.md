@@ -1,7 +1,41 @@
 # ANFINITY - COMPLETE SYSTEM MASTER SUMMARY
-**Status**: ✅ **PRODUCTION READY** | **Date**: March 5, 2026 | **Implementation**: 15/15 Core Features Complete
+**Status:** Development and operational validation ongoing. Historical implementation summary dated March 5, 2026; production readiness requires current evidence.
 
 ---
+
+## Engineering architecture and verification
+
+This overview describes the documented architecture, not a certification of production readiness. The historical implementation summary below contains completion claims that require fresh runtime verification.
+
+~~~mermaid
+flowchart LR
+    UI[React workspace] --> API[FastAPI]
+    API --> PG[(PostgreSQL)]
+    API --> S3[Object storage]
+    API --> Q[Redis task queue]
+    Q --> W[Celery ingestion workers]
+    W --> S3
+    W --> E[Parsing and embeddings]
+    E --> V[(Qdrant)]
+    W --> PG
+    API --> V
+    API --> LLM[Configured model provider]
+~~~
+
+**Design trade-offs:** asynchronous ingestion reduces request blocking but introduces eventual consistency and retry/recovery requirements. Workspace-scoped vector retrieval must remain consistent with relational authorization. External model providers introduce latency, cost and availability variability.
+
+**Reproduce backend tests:** from `Server/`, in an isolated environment with disposable PostgreSQL, Redis and vector storage configured:
+
+~~~sh
+python -m pip install -r requirements.txt
+python -m pytest --cov=app --cov-report=term-missing --cov-report=xml
+~~~
+
+This command is a verification procedure using the checked-in pytest dependencies, not an executed result. Record setup failures, skipped integration tests and coverage scope separately.
+
+**Benchmark protocol:** use a fixed, versioned synthetic corpus (100, 1,000 and 10,000 documents), labeled retrieval queries and a fixed embedding model. Measure ingestion documents/second, retrieval recall@10, p50/p95/p99 query latency, and failure/retry counts at concurrency 1, 5 and 20. Separate cold/warm cache and provider latency. Record commit, dataset seed, hardware, configuration and raw results. No measured baseline is asserted here.
+
+**Deployment evidence:** validate migrations, health/readiness, cross-workspace denial, ingestion-to-retrieval smoke tests and worker restart recovery on a staging instance before publishing deployment status. Attach dated, sanitized logs and coverage artifacts. Live production availability has not been independently established.
 
 ## EXECUTIVE SUMMARY
 
