@@ -25,6 +25,7 @@ except ImportError:
 from app.services.embeddings import get_embedding_service
 from app.services.postgresql_search import get_postgresql_search_service
 from app.services.rag_retriever import RAGRetriever, RetrievedChunk, get_rag_retriever
+from app.services.retrieval_candidates import RetrievalUnavailable
 from app.services.retrieval_relevance import analyze_chunk_relevance, analyze_query_intent
 from app.services.search_highlights import SearchHighlightExtractor, SearchTextChunk, stable_content_fingerprint
 from app.services.search_log_storage import insert_search_log
@@ -200,7 +201,7 @@ class SemanticSearchService:
     USAGE_WEIGHT = 0.15
     RECENCY_HALF_LIFE_DAYS = 28
 
-    def __init__(self, rag_retriever: RAGRetriever, embedding_service) -> None:
+    def __init__(self, rag_retriever: Optional[RAGRetriever], embedding_service) -> None:
         self.retriever = rag_retriever
         self.embedding_service = embedding_service
         self.postgresql_service = get_postgresql_search_service()
@@ -228,6 +229,7 @@ class SemanticSearchService:
         logger.info("Starting semantic search: workspace=%s query=%s", workspace_id, query)
         search_started = datetime.now(timezone.utc)
         strategy = "no_results"
+        degraded = False
         ranked_results: List[SemanticSearchResult] = []
         postgres_results: List[SemanticSearchResult] = []
         fallback_results: List[SemanticSearchResult] = []
@@ -243,6 +245,7 @@ class SemanticSearchService:
                         filters=filters,
                     )
             except Exception as exc:
+                degraded = True
                 logger.warning(
                     "PostgreSQL hybrid search unavailable for workspace=%s; falling back: %s",
                     workspace_id,
@@ -250,14 +253,20 @@ class SemanticSearchService:
                 )
 
         if include_retriever:
-            fallback_results = await self._search_retriever_fallback(
-                workspace_id=workspace_id,
-                user_id=user_id,
-                query=query,
-                limit=limit,
-                filters=filters,
-                db=db,
-            )
+            try:
+                fallback_results = await self._search_retriever_fallback(
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    query=query,
+                    limit=limit,
+                    filters=filters,
+                    db=db,
+                )
+            except RetrievalUnavailable:
+                if not postgres_results:
+                    raise
+                logger.warning("Serving note matches without document retrieval", exc_info=True)
+                degraded = True
 
         if postgres_results and fallback_results:
             ranked_results = self._rerank(self._dedupe_results([*postgres_results, *fallback_results]), query=query)
@@ -271,6 +280,10 @@ class SemanticSearchService:
             strategy = "retriever_fallback"
 
         final_results = self._diversify_results(ranked_results, limit=limit)
+        if degraded:
+            if not final_results:
+                raise RetrievalUnavailable("Search incomplete")
+            strategy += "_degraded"
         took_ms = int((datetime.now(timezone.utc) - search_started).total_seconds() * 1000)
         search_log_id = None
         if db is not None and log_execution:
@@ -365,8 +378,9 @@ class SemanticSearchService:
         filters: Dict[str, Any],
         db: Optional[AsyncSession],
     ) -> List[SemanticSearchResult]:
+        retriever = self.retriever or await asyncio.to_thread(get_rag_retriever)
         rag_result = await asyncio.to_thread(
-            self.retriever.retrieve,
+            retriever.retrieve,
             query=query,
             workspace_id=workspace_id,
             top_k=min(limit * 2, 60),
@@ -395,9 +409,9 @@ class SemanticSearchService:
         query: str,
         db: Optional[AsyncSession],
     ) -> List[SemanticSearchResult]:
-        del user_id, workspace_id
+        del user_id
         enriched: List[SemanticSearchResult] = []
-        hydrated_chunks = await self._hydrate_document_chunks(db, chunks)
+        hydrated_chunks = await self._hydrate_document_chunks(db, chunks, workspace_id)
 
         for chunk in hydrated_chunks:
             try:
@@ -454,6 +468,7 @@ class SemanticSearchService:
         self,
         db: Optional[AsyncSession],
         chunks: List[RetrievedChunk],
+        workspace_id: UUID,
     ) -> List[RetrievedChunk]:
         """Hydrate authoritative chunk text/title from SQL when vector payloads are sparse."""
         if db is None or not chunks or Chunk is None or Document is None:
@@ -474,11 +489,10 @@ class SemanticSearchService:
             rows = await db.execute(
                 select(Chunk, Document)
                 .join(Document, Chunk.document_id == Document.id)
-                .where(Chunk.id.in_(chunk_ids))
+                .where(Chunk.id.in_(chunk_ids), Document.workspace_id == workspace_id)
             )
         except Exception as exc:
-            logger.warning("Dropping retriever fallback chunks after failed SQL hydration: %s", exc)
-            return []
+            raise RetrievalUnavailable("Could not load document matches") from exc
 
         hydrated_by_id = {
             str(chunk_row.id): (chunk_row, document_row)
@@ -504,6 +518,7 @@ class SemanticSearchService:
                     chunk.document_id,
                     document_row.id,
                 )
+                continue
 
             merged_metadata = {
                 **(chunk_row.chunk_metadata or {}),
@@ -579,11 +594,13 @@ class SemanticSearchService:
             if remaining > 0:
                 all_chunks.extend(chunks[:remaining])
 
-        query_embedding = self._safe_embed_query(query)
+        query_embedding = await asyncio.to_thread(self._safe_embed_query, query)
         chunk_embeddings: Dict[str, List[float]] = {}
         if query_embedding and all_chunks and hasattr(self.embedding_service, "embed_batch"):
             try:
-                embeddings = self.embedding_service.embed_batch([chunk.text for chunk in all_chunks])
+                embeddings = await asyncio.to_thread(
+                    self.embedding_service.embed_batch, [chunk.text for chunk in all_chunks],
+                )
                 chunk_embeddings = {
                     chunk.chunk_id: vector
                     for chunk, vector in zip(all_chunks, embeddings)
@@ -1067,7 +1084,7 @@ class SemanticSearchService:
             async with db.begin_nested():
                 query_embedding = None
                 try:
-                    query_embedding = self.embedding_service.embed_query(query)
+                    query_embedding = await asyncio.to_thread(self.embedding_service.embed_query, query)
                 except Exception as exc:
                     logger.warning("Failed to generate query embedding for analytics: %s", exc)
 
@@ -1175,6 +1192,5 @@ class SemanticSearchService:
 def get_semantic_search_service(db: Optional[AsyncSession] = None) -> SemanticSearchService:
     """Create and return a configured SemanticSearchService."""
     del db
-    retriever = get_rag_retriever()
-    embedding_service = get_embedding_service()
-    return SemanticSearchService(retriever, embedding_service)
+    # Cached and notes-only searches never need a vector connection.
+    return SemanticSearchService(None, get_embedding_service())

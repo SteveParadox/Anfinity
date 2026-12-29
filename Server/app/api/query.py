@@ -14,8 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.audit import AuditAction, AuditLogger, EntityType
 from app.core.auth import get_current_active_user, get_workspace_context
+from app.core.permissions import ensure_workspace_permission
 from app.database.models import Answer, Chunk, Document, Feedback, Query, User as DBUser
 from app.database.session import get_db, log_session_query_metrics
+from app.services.retrieval_candidates import RetrievalUnavailable
 from app.ingestion.source_locations import enrich_citation_metadata
 from app.services.answer_generator import RetrievedChunk as AnswerRetrievedChunk
 from app.services.answer_generator import get_answer_generator
@@ -244,16 +246,24 @@ def _confidence_factors_from_chunks(
 async def _hydrate_sources(
     db: AsyncSession,
     rag_chunks: List[Any],
+    workspace_id: UUID,
     include_sources: bool,
 ) -> tuple[List[Source], List[str]]:
     if not rag_chunks:
         return [], []
 
-    chunk_ids = [UUID(str(chunk.chunk_id)) for chunk in rag_chunks]
+    chunk_ids = []
+    for chunk in rag_chunks:
+        try:
+            chunk_ids.append(UUID(str(chunk.chunk_id)))
+        except (ValueError, TypeError):
+            continue
+    if not chunk_ids:
+        return [], []
     result = await db.execute(
         select(Chunk, Document)
         .join(Document, Chunk.document_id == Document.id)
-        .where(Chunk.id.in_(chunk_ids))
+        .where(Chunk.id.in_(chunk_ids), Document.workspace_id == workspace_id)
     )
     chunk_map = {str(chunk.id): (chunk, doc) for chunk, doc in result.all()}
 
@@ -265,6 +275,8 @@ async def _hydrate_sources(
         if not chunk_row:
             continue
         chunk, doc = chunk_row
+        if str(retrieved.document_id) != str(doc.id):
+            continue
         text = (chunk.text or "").strip()
         if not text:
             continue
@@ -287,6 +299,7 @@ async def _hydrate_sources(
 async def _hydrate_answer_chunks(
     db: AsyncSession,
     rag_chunks: List[Any],
+    workspace_id: UUID,
 ) -> List[AnswerRetrievedChunk]:
     """Hydrate retrieved chunk IDs back to full chunk text and metadata."""
     if not rag_chunks:
@@ -307,7 +320,7 @@ async def _hydrate_answer_chunks(
         result = await db.execute(
             select(Chunk, Document)
             .join(Document, Chunk.document_id == Document.id)
-            .where(Chunk.id.in_(chunk_ids))
+            .where(Chunk.id.in_(chunk_ids), Document.workspace_id == workspace_id)
         )
         chunk_map = {str(chunk.id): (chunk, doc) for chunk, doc in result.all()}
     except Exception as exc:
@@ -332,6 +345,7 @@ async def _hydrate_answer_chunks(
                 getattr(retrieved, "document_id", ""),
                 doc.id,
             )
+            continue
 
         metadata = {
             **(chunk.chunk_metadata or {}),
@@ -519,7 +533,7 @@ async def query(
     start_time = time.time()
     step_times: Dict[str, float] = {}
 
-    await get_workspace_context(query_request.workspace_id, current_user, db)
+    await ensure_workspace_permission(query_request.workspace_id, current_user, db, section="search", action="create")
 
     query_record = Query(
         workspace_id=query_request.workspace_id,
@@ -534,7 +548,9 @@ async def query(
 
     try:
         vec_start = time.time()
-        retriever = get_rag_retriever(similarity_threshold=0.45, top_k=query_request.top_k)
+        retriever = await asyncio.to_thread(
+            get_rag_retriever, similarity_threshold=0.45, top_k=query_request.top_k,
+        )
         rag_result = await asyncio.to_thread(
             retriever.retrieve,
             query=query_request.query,
@@ -561,7 +577,7 @@ async def query(
             else settings.ai_runtime.llm.ollama_model
         )
         model_used = query_request.model or configured_model
-        sources, _ = await _hydrate_sources(db, rag_result.chunks, query_request.include_sources)
+        sources, _ = await _hydrate_sources(db, rag_result.chunks, query_request.workspace_id, query_request.include_sources)
         evidence_summary: Dict[str, float] = {}
         reliable_evidence = False
         note_search_strategy: Optional[str] = None
@@ -570,12 +586,13 @@ async def query(
         answer_generation_status = "not_started"
         answer_generation_error: Optional[str] = None
 
-        answer_chunks = await _hydrate_answer_chunks(db, rag_result.chunks)
+        answer_chunks = await _hydrate_answer_chunks(db, rag_result.chunks, query_request.workspace_id)
 
         if query_request.top_k > 0:
             semantic_start = time.time()
             try:
-                semantic_execution = await get_semantic_search_service().search(
+                service = await asyncio.to_thread(get_semantic_search_service)
+                semantic_execution = await service.search(
                     workspace_id=query_request.workspace_id,
                     user_id=current_user.id,
                     query=query_request.query,
@@ -761,6 +778,9 @@ async def query(
         )
     except HTTPException:
         raise
+    except RetrievalUnavailable as exc:
+        logger.warning("Search dependency unavailable", exc_info=True)
+        raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
     except Exception as exc:
         logger.error("Query execution failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Query failed: {exc}") from exc

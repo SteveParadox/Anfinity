@@ -9,7 +9,7 @@ from uuid import UUID
 from app.services.embeddings import get_embedding_service
 from app.services.retrieval_relevance import analyze_chunk_relevance, analyze_query_intent
 from app.services.vector_db import get_vector_db_client
-from app.services.retrieval_candidates import RetrievedChunk, fetch_candidates
+from app.services.retrieval_candidates import RetrievedChunk, fetch_candidates, retrieval_clients
 
 
 logger = logging.getLogger(__name__)
@@ -58,8 +58,9 @@ class RAGRetriever:
         top_k: int = 10,
         max_documents: int = 5
     ):
-        self.embedding_service = get_embedding_service()
-        self.vector_db = get_vector_db_client()
+        self.embedding_service, self.vector_db = retrieval_clients(
+            get_embedding_service, get_vector_db_client,
+        )
         self.similarity_threshold = similarity_threshold
         self.top_k = top_k
         self.max_documents = max_documents
@@ -77,63 +78,48 @@ class RAGRetriever:
         workspace_id_str = str(workspace_id)
         collection_name = collection_name or workspace_id_str
 
-        try:
-            query_variants = self._expand_query_variants(query)
-            candidates, _ = fetch_candidates(
-                self.embedding_service, self.vector_db,
-                variants=query_variants,
-                workspace_id=workspace_id_str,
-                collection_name=collection_name,
-                top_k=top_k,
-                score_threshold=max(self.similarity_threshold - 0.05, 0.30),
-            )
+        query_variants = self._expand_query_variants(query)
+        candidates, _ = fetch_candidates(
+            self.embedding_service, self.vector_db,
+            variants=query_variants,
+            workspace_id=workspace_id_str,
+            collection_name=collection_name,
+            top_k=top_k,
+            score_threshold=max(self.similarity_threshold - 0.05, 0.30),
+        )
 
-            if not candidates:
-                return RagResult(
-                    chunks=[],
-                    avg_similarity=0,
-                    unique_documents=0,
-                    confidence=0,
-                    query_variants=query_variants,
-                    discarded_chunks=[],
-                )
-
-            reranked_chunks, discarded_chunks = self._rerank_with_fallbacks(
-                query=query,
-                chunks=candidates,
-                top_k=top_k,
-            )
-
-            logger.info(
-                f"RAG retrieval: query='{query[:50]}' candidates={len(candidates)} "
-                f"reranked={len(reranked_chunks)} discarded={len(discarded_chunks)}"
-            )
-
-            diverse_chunks = self._apply_diversity_cap(reranked_chunks, top_k=top_k)
-            confidence = self._compute_confidence(diverse_chunks, query=query)
-
-            return RagResult(
-                chunks=diverse_chunks,
-                avg_similarity=mean([c.similarity for c in diverse_chunks]) if diverse_chunks else 0,
-                unique_documents=len(set(c.document_id for c in diverse_chunks)),
-                confidence=confidence,
-                query_variants=query_variants,
-                discarded_chunks=discarded_chunks,
-            )
-
-        except Exception as e:
-            error_msg = str(e)
-            if "embedding" in error_msg.lower() or "provider" in error_msg.lower():
-                logger.error("Embedding service failed during RAG retrieval: %s", e)
-                raise
-
-            logger.warning("Non-embedding error in RAG retrieval: %s", e)
+        if not candidates:
             return RagResult(
                 chunks=[],
                 avg_similarity=0,
                 unique_documents=0,
                 confidence=0,
+                query_variants=query_variants,
+                discarded_chunks=[],
             )
+
+        reranked_chunks, discarded_chunks = self._rerank_with_fallbacks(
+            query=query,
+            chunks=candidates,
+            top_k=top_k,
+        )
+
+        logger.info(
+            f"RAG retrieval: query='{query[:50]}' candidates={len(candidates)} "
+            f"reranked={len(reranked_chunks)} discarded={len(discarded_chunks)}"
+        )
+
+        diverse_chunks = self._apply_diversity_cap(reranked_chunks, top_k=top_k)
+        confidence = self._compute_confidence(diverse_chunks, query=query)
+
+        return RagResult(
+            chunks=diverse_chunks,
+            avg_similarity=mean([c.similarity for c in diverse_chunks]) if diverse_chunks else 0,
+            unique_documents=len(set(c.document_id for c in diverse_chunks)),
+            confidence=confidence,
+            query_variants=query_variants,
+            discarded_chunks=discarded_chunks,
+        )
 
     def _expand_query_variants(self, query: str) -> List[str]:
         """Generate grounded query variants.

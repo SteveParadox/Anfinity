@@ -6,14 +6,16 @@ from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.auth import get_current_user
-from app.database.models import Document, DocumentStatus, User as DBUser, Workspace, WorkspaceMember
+from app.core.auth import get_current_active_user
+from app.core.permissions import ensure_workspace_permission
+from app.database.models import Document, DocumentStatus, User as DBUser
 from app.database.session import get_db
+from app.services.retrieval_candidates import RetrievalUnavailable
 from app.ingestion.source_locations import source_location_payload
 from app.services.top_k_retriever import get_top_k_retriever
 
@@ -59,6 +61,15 @@ class BulkRetrievalRequest(BaseModel):
     queries: List[str] = Field(..., min_length=1, max_length=10)
     top_k: int = Field(default=4, ge=1, le=20)
 
+    @field_validator("queries")
+    @classmethod
+    def validate_queries(cls, queries: List[str]) -> List[str]:
+        if any(not q.strip() or len(q) > 2000 for q in queries):
+            raise ValueError("Queries must contain text and be at most 2000 characters")
+        if len(set(queries)) != len(queries):
+            raise ValueError("Duplicate queries would overwrite each other in the result map")
+        return queries
+
 
 class BulkRetrievalResponse(BaseModel):
     results: Dict[str, RetrievalResponse]
@@ -70,17 +81,6 @@ def _workspace_uuid(value: str) -> UUID:
         return UUID(value)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid workspace ID format") from exc
-
-
-async def _verify_workspace_access(workspace_id: UUID, user: DBUser, db: AsyncSession) -> bool:
-    member = select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == workspace_id,
-        WorkspaceMember.user_id == user.id,
-    ).exists()
-    allowed = select(Workspace.id).where(
-        Workspace.id == workspace_id, (Workspace.owner_id == user.id) | member,
-    )
-    return (await db.scalar(allowed)) is not None
 
 
 def _build_stats(result: Any) -> Dict[str, Any]:
@@ -125,16 +125,16 @@ async def retrieve_top_k_chunks(
     workspace_id: str,
     request: RetrievalRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: DBUser = Depends(get_current_user),
+    current_user: DBUser = Depends(get_current_active_user),
 ):
     start_time = time.perf_counter()
     ws_uuid = _workspace_uuid(workspace_id)
 
-    if not await _verify_workspace_access(ws_uuid, current_user, db):
-        raise HTTPException(status_code=403, detail="Access denied to this workspace")
+    await ensure_workspace_permission(ws_uuid, current_user, db, section="search", action="create")
 
     try:
-        retriever = get_top_k_retriever(
+        retriever = await asyncio.to_thread(
+            get_top_k_retriever,
             db=db,
             top_k=request.top_k,
             similarity_threshold=request.similarity_threshold,
@@ -168,6 +168,9 @@ async def retrieve_top_k_chunks(
         )
     except HTTPException:
         raise
+    except RetrievalUnavailable as exc:
+        logger.warning("Search dependency unavailable", exc_info=True)
+        raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
     except Exception as exc:
         logger.error("Retrieval error: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Retrieval failed: {exc}") from exc
@@ -178,17 +181,25 @@ async def bulk_retrieve_chunks(
     workspace_id: str,
     request: BulkRetrievalRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: DBUser = Depends(get_current_user),
+    current_user: DBUser = Depends(get_current_active_user),
 ):
     start_time = time.perf_counter()
     ws_uuid = _workspace_uuid(workspace_id)
-    if not await _verify_workspace_access(ws_uuid, current_user, db):
-        raise HTTPException(status_code=403, detail="Access denied to this workspace")
+    await ensure_workspace_permission(ws_uuid, current_user, db, section="search", action="create")
 
-    retriever = get_top_k_retriever(db=db, top_k=request.top_k, similarity_threshold=0.45)
+    try:
+        retriever = await asyncio.to_thread(
+            get_top_k_retriever, db=db, top_k=request.top_k, similarity_threshold=0.45,
+        )
+    except RetrievalUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
     results: Dict[str, RetrievalResponse] = {}
     for query in request.queries:
-        result = await asyncio.to_thread(retriever.retrieve, query=query, workspace_id=ws_uuid, top_k=request.top_k)
+        try:
+            result = await asyncio.to_thread(retriever.retrieve, query=query, workspace_id=ws_uuid, top_k=request.top_k)
+        except RetrievalUnavailable as exc:
+            logger.warning("Bulk retrieval unavailable", exc_info=True)
+            raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
         payloads = _as_payloads(result)
         results[query] = RetrievalResponse(
             query=query,
@@ -206,11 +217,10 @@ async def bulk_retrieve_chunks(
 async def get_retrieval_stats(
     workspace_id: str,
     db: AsyncSession = Depends(get_db),
-    current_user: DBUser = Depends(get_current_user),
+    current_user: DBUser = Depends(get_current_active_user),
 ):
     ws_uuid = _workspace_uuid(workspace_id)
-    if not await _verify_workspace_access(ws_uuid, current_user, db):
-        raise HTTPException(status_code=403, detail="Access denied to this workspace")
+    await ensure_workspace_permission(ws_uuid, current_user, db, section="search", action="view")
 
     counts = await db.execute(
         select(func.count(Document.id), func.count(Document.id).filter(
@@ -236,7 +246,7 @@ async def semantic_search(
     query: str = Query(..., min_length=1, max_length=2000),
     top_k: int = Query(default=4, ge=1, le=20),
     db: AsyncSession = Depends(get_db),
-    current_user: DBUser = Depends(get_current_user),
+    current_user: DBUser = Depends(get_current_active_user),
 ):
     return await retrieve_top_k_chunks(
         workspace_id=workspace_id,

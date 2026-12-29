@@ -3,7 +3,7 @@ import asyncio, json, tempfile, unittest, uuid
 from pathlib import Path
 from types import SimpleNamespace
 import httpx
-from workspace_load import corpus,run,stats,summary
+from workspace_load import answer_signals,corpus,run,stats,summary
 
 class DriverChecks(unittest.TestCase):
     def test_fixture(self):
@@ -34,6 +34,16 @@ class DriverChecks(unittest.TestCase):
             self.assertEqual(json.loads((out/'ingestion.json').read_text())['errors'], 1)
             self.assertFalse((out/'search.json').exists())
 
+    def test_answer_schema_and_abstentions(self):
+        payload = dict(answer='13 minutes', answer_id='a', confidence=.9, sources=[{'document_id':'d'}])
+        self.assertEqual(answer_signals(payload, {'d'}), ({'d'}, True))
+        for invalid in [dict(answer=' '), dict(sources=None), dict(sources=[{}]), dict(confidence=float('nan'))]:
+            with self.assertRaises(ValueError):
+                answer_signals({**payload, **invalid}, {'d'})
+        with self.assertRaises(RuntimeError):
+            answer_signals(payload, {'unrelated'})
+        self.assertFalse(answer_signals(dict(payload, confidence=0), {'d'})[1])
+
     def test_flow(self):
         with tempfile.TemporaryDirectory() as td:
             out=Path(td)
@@ -53,7 +63,7 @@ class DriverChecks(unittest.TestCase):
                     first=q not in seen
                     seen.add(q)
                     return httpx.Response(200,json=dict(query=q,results=[dict(document_id=q.split()[5])],cached=not first))
-                if path=='/query': return httpx.Response(200,json=dict(answer='stub',answer_id='stub'))
+                if path=='/query': return httpx.Response(200,json=dict(answer='stub',answer_id='stub',confidence=0,sources=[]))
                 raise AssertionError(path)
             async def check():
                 async with httpx.AsyncClient(transport=httpx.MockTransport(fake),base_url='http://fake.invalid') as client:
@@ -62,5 +72,9 @@ class DriverChecks(unittest.TestCase):
             j=json.loads((out/'search.json').read_text())
             self.assertEqual(j['first']['recall_at_10'],1)
             self.assertEqual(j['repeat']['cache_hit']['n'],1000)
-            self.assertEqual(json.loads((out/'paired.json').read_text())['both_http_ok'],100)
+            pairs = json.loads((out/'paired.json').read_text())
+            self.assertEqual(pairs['both_http_ok'],100)
+            self.assertEqual(pairs['without_evidence'],100)
+            self.assertEqual(pairs['source_and_minutes'],0)
+            self.assertLessEqual(pairs['first_response']['p95_ms'], pairs['both']['p95_ms'])
 if __name__=='__main__': unittest.main()

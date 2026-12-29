@@ -119,6 +119,7 @@ interface SearchDisplayResult {
 }
 
 interface SemanticSearchResponsePayload {
+  degraded?: boolean;
   results: SemanticResult[];
   search_log_id?: string | null;
 }
@@ -220,9 +221,10 @@ export function SearchView() {
   const authContext = useContext(AuthContext);
   const workspaceId = authContext?.currentWorkspaceId;
   const hasPermission = authContext?.hasPermission ?? (() => false);
-  const canUseSearch = Boolean(workspaceId && hasPermission(workspaceId, 'search', 'view'));
+  const canUseSearch = Boolean(workspaceId && hasPermission(workspaceId, 'search', 'view')
+    && hasPermission(workspaceId, 'search', 'create'));
   // A new workspace gets a fresh view, including its results and feedback.
-  return <WorkspaceSearch key={JSON.stringify([workspaceId, canUseSearch])}
+  return <WorkspaceSearch key={JSON.stringify([authContext?.user?.id, workspaceId, canUseSearch])}
     workspaceId={workspaceId} canUseSearch={canUseSearch} />;
 }
 
@@ -239,13 +241,15 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
   const waitingForAnswer = answer?.status === 'pending';
   const [validationError, setValidationError] = useState<string | null>(null);
   const error = validationError || [
+    matches?.status === 'ready' && matches.value.degraded && 'Some sources are unavailable. Showing partial matches.',
     matches?.status === 'failed' && 'Semantic search is unavailable right now.',
     answer?.status === 'failed' && 'Grounded answer generation is unavailable right now.',
   ].filter(Boolean).join(' ');
   const [selectedResult, setSelectedResult] = useState<SearchDisplayResult | null>(null);
   const [activeFilters, setActiveFilters] = useState<string[]>([]);
   const semanticResults = useMemo(() => matches?.status === 'ready' ? matches.value.results : [], [matches]);
-  const searchLogId = matches?.status === 'ready' ? matches.value.search_log_id ?? null : null;
+  const [feedbackLogId, setFeedbackLogId] = useState<string | null>(null);
+  const searchLogId = (matches?.status === 'ready' ? matches.value.search_log_id : null) ?? feedbackLogId;
   const queryResults = answer?.status === 'ready' ? answer.value : null;
   const [notes, setNotes] = useState<Note[]>([]);
   
@@ -456,6 +460,7 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
     request.current?.abort();
     request.current = null;
     setMatches(null);
+    setFeedbackLogId(null);
     setAnswer(null);
     setValidationError(null);
     setSelectedResult(null);
@@ -516,6 +521,7 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
 
   useEffect(() => {
     if (waitingForMatches) return;
+    const owner = request.current;
     let cancelled = false;
     const loadFeedbackForCurrentSearch = async () => {
       if (!queryResults?.answer_id) {
@@ -529,7 +535,7 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
           query_id: queryResults.query_id,
         });
 
-        if (cancelled) {
+        if (cancelled || owner !== request.current || owner?.signal.aborted) {
           return;
         }
 
@@ -556,8 +562,11 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
           }
         }
 
-        setAnswerFeedbackDraft(nextAnswerDraft);
-        setResultFeedbackDrafts(nextResultDrafts);
+        // Feedback may arrive after the user started editing or saving.
+        setAnswerFeedbackDraft(current =>
+          current.feedbackType || current.showDetails || current.feedbackComment || current.submitting
+            ? current : nextAnswerDraft);
+        setResultFeedbackDrafts(current => ({ ...nextResultDrafts, ...current }));
       } catch (err) {
         console.error('Failed to load scoped feedback for current search:', err);
       }
@@ -634,6 +643,7 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
         },
       });
 
+      if (submission !== request.current || submission?.signal.aborted) return;
       const submitted: SubmittedFeedbackState = {
         feedbackId: result.feedback_id,
         feedbackType: draft.feedbackType,
@@ -646,8 +656,8 @@ function WorkspaceSearch({ workspaceId, canUseSearch }: {
       const weightMessage = targetKind === 'answer' && result.chunks_updated.length > 0
         ? ` ${result.chunks_updated.length} source chunk(s) reweighted.`
         : '';
-      if (result.search_log_id) {
-        setSearchLogId((current) => current || result.search_log_id || current);
+      if (!searchLogId && result.search_log_id) {
+        setFeedbackLogId(result.search_log_id);
       }
       patchDraft((current) => ({
         ...current,

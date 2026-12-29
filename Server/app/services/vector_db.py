@@ -556,12 +556,16 @@ class VectorDBClient:
     ) -> List[Dict[str, Any]]:
         """Return the *limit* most similar vectors to *query_vector*."""
         if not query_vector:
+            if self.require_qdrant:
+                raise ValueError("Empty query vector")
             logger.error("search_similar: query_vector is empty — returning []")
             return []
 
         self._ensure_connected()
         expected_dim = self.get_collection_dimension(collection_name) or len(query_vector) or self.embedding_dim
         if not is_valid_vector(query_vector, expected_dim):
+            if self.require_qdrant:
+                raise ValueError("Invalid query vector for collection")
             logger.error(
                 "search_similar: query vector is invalid (dim=%d, distinct=%d, "
                 "expected_dim=%d) — returning [].",
@@ -628,8 +632,13 @@ class VectorDBClient:
                 for r in results
             ]
         except Exception as exc:
+            # A new workspace can legitimately have no collection yet.
+            if getattr(exc, "status_code", None) == 404:
+                detail = str(getattr(exc, "content", exc)).lower()
+                if "collection" in detail and ("not found" in detail or "doesn't exist" in detail):
+                    return []
             logger.error("Error searching collection '%s': %s", collection_name, exc)
-            return []
+            raise
 
     def delete_points(
         self,

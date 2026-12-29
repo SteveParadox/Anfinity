@@ -15,8 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import WorkspaceContext, get_current_active_user, get_workspace_context
 from app.core.audit import AuditAction, EntityType, AuditEventPayload, stage_audit_event
+from app.core.permissions import ensure_workspace_permission
 from app.database.models import Answer, Chunk, Document, Query, SearchFeedback, SearchLog, User as DBUser
 from app.database.session import get_db
+from app.services.retrieval_candidates import RetrievalUnavailable
 from app.ingestion.source_locations import enrich_citation_metadata, source_location_payload
 from app.services.answer_generator import GeneratedAnswer, RetrievedChunk, get_answer_generator
 from app.services.feedback_handler import get_feedback_handler
@@ -483,7 +485,9 @@ async def _get_retrieved_chunks(
     try:
         from app.services.top_k_retriever import get_top_k_retriever
 
-        retriever = get_top_k_retriever(db=db, top_k=top_k, similarity_threshold=similarity_threshold)
+        retriever = await asyncio.to_thread(
+            get_top_k_retriever, db=db, top_k=top_k, similarity_threshold=similarity_threshold,
+        )
         result = await asyncio.to_thread(
             retriever.retrieve,
             query=query,
@@ -507,7 +511,10 @@ async def _get_retrieved_chunks(
             )
             for chunk in result.chunks
         ]
-        return await _hydrate_retrieved_chunks(db, raw_chunks)
+        return await _hydrate_retrieved_chunks(db, raw_chunks, workspace_id)
+    except RetrievalUnavailable as exc:
+        logger.warning("Search dependency unavailable", exc_info=True)
+        raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
     except Exception as exc:
         logger.error("Error retrieving chunks: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to retrieve chunks: {exc}") from exc
@@ -516,6 +523,7 @@ async def _get_retrieved_chunks(
 async def _hydrate_retrieved_chunks(
     db: AsyncSession,
     chunks: List[RetrievedChunk],
+    workspace_id: UUID,
 ) -> List[RetrievedChunk]:
     """Replace sparse vector payload data with authoritative chunk rows."""
     if not chunks:
@@ -536,7 +544,7 @@ async def _hydrate_retrieved_chunks(
         rows = await db.execute(
             select(Chunk, Document)
             .join(Document, Chunk.document_id == Document.id)
-            .where(Chunk.id.in_(chunk_ids))
+            .where(Chunk.id.in_(chunk_ids), Document.workspace_id == workspace_id)
         )
     except Exception as exc:
         logger.warning("Dropping retrieved chunks after failed answer-source hydration: %s", exc)
@@ -566,6 +574,7 @@ async def _hydrate_retrieved_chunks(
                 chunk.document_id,
                 document_row.id,
             )
+            continue
 
         merged_metadata = {
             **(chunk_row.chunk_metadata or {}),
@@ -614,7 +623,7 @@ async def generate_answer(
     db: AsyncSession = Depends(get_db),
 ) -> AnswerGenerationResponse:
     start_time = time.time()
-    await _verify_workspace_access(request.workspace_id, current_user, db)
+    await ensure_workspace_permission(request.workspace_id, current_user, db, section="search", action="create")
 
     query_record = Query(workspace_id=request.workspace_id, user_id=current_user.id, query_text=request.query)
     db.add(query_record)

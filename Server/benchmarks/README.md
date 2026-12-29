@@ -10,7 +10,8 @@ Run these from the repository root, in separate processes. The Python checks inj
 python -B Server/benchmarks/check_search.py
 python -B Server/benchmarks/check_routes.py
 python -B Server/benchmarks/check_driver.py
-node --test frontend/tools/progressive-search.test.mjs
+# The API client checks use TypeScript from the frontend development dependencies.
+node --test frontend/tools/progressive-search.test.mjs frontend/tools/search-client.test.mjs
 python -B Server/benchmarks/local_retrieval.py > local-retrieval.jsonl
 ```
 
@@ -58,7 +59,7 @@ Repeat each combination of 100, 1,000 and 10,000 documents with 1, 5 and 20 conc
 - Count indexed documents from the first submission until the final status poll. Two-second polling plus pagination can overstate completion time. Reject incomplete corpora. The driver never retries. Count worker retries separately from Celery events, reporting unavailable telemetry as unknown.
 - Score 100 unique queries at limit 10. Each query has one relevant document, so document recall@10 equals the hit rate. Empty responses count as misses. Report hits per attempt and per valid response alongside failures. Evaluate paraphrases and unanswerable questions separately before generalizing beyond identifier lookup.
 - Repeat the same queries ten times for cache measurements. Separate observed cache hits and misses. Report nearest-rank p50/p95/p99 at the client and retain the sample sizes. Small samples make p99 exploratory.
-- The optional final 100 pairs issue GET /search/semantic and POST /query concurrently. This doubles the maximum number of outstanding HTTP requests. Compare first response and pair completion. Check the source-and-minutes proxy against generation status and actual answer text. Match audit records by answer ID. Count abstentions, fallbacks, failed generations and provider time separately. An HTTP success can carry an abstention.
+- The optional final 100 pairs issue GET /search/semantic and POST /query concurrently. This doubles the maximum number of outstanding HTTP requests. Both timers start at the same instant and end when the first or last response has been read and decoded. A degraded search counts as an error. The without_evidence count covers valid pairs with zero confidence, no sources or the standard insufficient-evidence message. Those responses cannot contribute to the source-and-minutes count. Check the source-and-minutes proxy against generation status and actual answer text. Match audit records by answer ID. Count abstentions, fallbacks, failed generations and provider time separately. An HTTP success can carry an abstention.
 - In a browser, delay each request in turn and verify the first successful section renders while the other remains pending. Repeat with one rejection, a quick replacement query and a workspace switch. Confirm stale content never reappears. Record first visible results separately from HTTP timing.
 
 Reject reports from mixed deployments, mock storage, partial corpora or unexpected model changes. Keep sanitized run.json, fixture.json, ids.json, events.jsonl, ingestion.json, search.json and paired.json with the service metadata. The recorded driver checkout alone does not identify the service.

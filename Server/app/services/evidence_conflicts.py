@@ -22,7 +22,7 @@ _MODAL = re.compile(r"\b(can(?:not)?|must|should|will|is|are|was|were|has|have|d
 _STATE = re.compile(r"\b(?:(?:is|are|was|were) )?(not )?(" + "|".join(_STATES) + r")\b")
 _VALUE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|ms|%)"
                     r"(?!\w)")
-_SPLIT = re.compile(r"[;!?\n]+|\.(?=\s|$)")
+_SPLIT = re.compile(r"(?<=[?])|[;!\n]+|\.(?=\s|$)")
 _UNCERTAIN = re.compile(r"\b(if|unless|might|may|could|perhaps|either|or|between|approximately|about)\b")
 _COPULA = re.compile(r"\b(is|are|was|were|equals)\s*$")
 
@@ -30,9 +30,18 @@ _COPULA = re.compile(r"\b(is|are|was|were|equals)\s*$")
 def _claims(text):
     for sentence in _SPLIT.split((text or "").casefold().replace("’", "'")):
         clause = " ".join(sentence.replace("can't", "cannot").split()).strip(" .")
-        if not clause or _UNCERTAIN.search(clause) or clause.count(" not ") > 1:
+        if not clause or "?" in clause or _UNCERTAIN.search(clause) or clause.count(" not ") > 1:
             continue
         states = list(_STATE.finditer(clause))
+        # A state can be part of an action ("can turn alerts on").
+        # Compare the whole action as well as any explicit state pair.
+        modal = _MODAL.search(clause)
+        if modal and (not states or modal[1] in {"can", "cannot", "must", "should", "will"}):
+            subject = clause[:modal.start()].strip()
+            predicate = clause[modal.end():].strip()
+            if subject and predicate:
+                verb = "can" if modal[1] == "cannot" else modal[1]
+                yield ("modal", subject, verb, predicate), not (modal[2] or modal[1] == "cannot"), modal[0]
         if len(states) == 1:
             match = states[0]
             subject = clause[:match.start()].strip(" :=,")
@@ -49,14 +58,6 @@ def _claims(text):
                 if match[1]:
                     continue
             yield ("state", subject, family, suffix, tense), positive != bool(match[1]), match[0]
-        elif not states:
-            modal = _MODAL.search(clause)
-            if modal:
-                subject = clause[:modal.start()].strip()
-                predicate = clause[modal.end():].strip()
-                if subject and predicate:
-                    verb = "can" if modal[1] == "cannot" else modal[1]
-                    yield ("modal", subject, verb, predicate), not (modal[2] or modal[1] == "cannot"), modal[0]
         values = list(_VALUE.finditer(clause))
         if len(values) == 1:
             match = values[0]

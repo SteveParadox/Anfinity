@@ -50,6 +50,25 @@ def summary(rows):
                 cache_miss=stats([r['ms'] for r in valid if not r['cached']]),
                 empty=sum(not r['ids'] for r in valid))
 
+def answer_signals(body, expected):
+    """Validate an answer separately from its grounding and correctness."""
+    answer = body.get('answer')
+    sources = body.get('sources')
+    confidence = body.get('confidence')
+    if (not isinstance(answer, str) or not answer.strip() or not body.get('answer_id')
+            or not isinstance(sources, list) or type(confidence) not in (int, float)
+            or not 0 <= confidence <= 1):
+        raise ValueError('bad answer')
+    ids = set()
+    for source in sources:
+        if not isinstance(source, dict) or not isinstance(source.get('document_id'), str):
+            raise ValueError('bad source')
+        ids.add(source['document_id'])
+    if ids - expected:
+        raise RuntimeError('Unrecognized answer source. Reject run.')
+    return ids, bool(ids and confidence > 0 and "couldn't find enough reliable information" not in answer.lower())
+
+
 async def run(a,client,docs,queries):
     with (a.out/'events.jsonl').open('x', buffering=1) as log:
         return await measure(a, client, docs, queries, log)
@@ -97,15 +116,18 @@ async def measure(a, client, docs, queries, log):
         raise RuntimeError('Upload errors or duplicate IDs. No retrieval score.')
     states = {}
     while expected:
+        seen = set()
         for page in range(1,math.ceil(len(expected)/100)+1):
             obj = await listing(page)
             if obj['total']!=len(expected): raise RuntimeError('Corpus size changed, reject run')
             for row in obj['items']:
                 key = row['id']
-                if key not in expected: raise RuntimeError('Unexpected document')
+                if key not in expected or key in seen: raise RuntimeError('Unexpected or duplicate document')
+                seen.add(key)
                 if states.get(key)!=row['status']:
                     states[key]=row['status']
                     record('state',id=key,status=row['status'],elapsed_s=time.perf_counter()-t0)
+        if seen != expected: raise RuntimeError('Incomplete document listing')
         if all(states.get(k) in ('indexed','failed') for k in expected): break
         if time.perf_counter()-t0 >= a.deadline: break
         await asyncio.sleep(2)
@@ -116,10 +138,14 @@ async def measure(a, client, docs, queries, log):
         indexed_per_s=indexed/elapsed)
     save(out/'ingestion.json',ingestion)
     if indexed!=len(docs): raise RuntimeError('Incomplete indexing. No retrieval score.')
-    async def search(item):
+    async def search(item, started=None):
         phase,i,q=item
         ms,obj,err=await request('GET','/search/semantic',params={**scope,'q':q['q'],'limit':10})
         row=dict(phase=phase,i=i,ms=ms,error=err,target=mapping[q['target']])
+        if started is not None:
+            row['elapsed_ms'] = (time.perf_counter()-started)*1000
+        if not err and obj.get('degraded'):
+            row['error'] = err = 'partial_search'
         if not err:
             try:
                 if not isinstance(obj['results'], list) or len(obj['results']) > 10:
@@ -142,21 +168,27 @@ async def measure(a, client, docs, queries, log):
         async def pair(i):
             q=queries[i]
             t=time.perf_counter()
-            s,(ms,body,err)=await asyncio.gather(search(('paired',i,q)),request('POST','/query',
-                json={**scope,'query':q['q'],'top_k':10,'include_sources':True}))
-            both=(time.perf_counter()-t)*1000
-            body=body or {}
-            if not err and (not isinstance(body.get('answer'),str) or not body.get('answer_id')): err='bad_payload'
-            sources = body.get('sources') or []
-            ids = {str(source.get('document_id')) for source in sources if isinstance(source,dict)}
-            if ids - expected:
-                raise RuntimeError('Unrecognized answer source. Reject run.')
+            async def answer():
+                result = await request('POST', '/query', json={
+                    **scope, 'query': q['q'], 'top_k': 10, 'include_sources': True,
+                })
+                return (*result, (time.perf_counter()-t)*1000)
+            s, (ms, body, err, answer_elapsed) = await asyncio.gather(search(('paired', i, q), t), answer())
+            both = max(s['elapsed_ms'], answer_elapsed)
+            body = body or {}
+            ids, has_evidence = set(), False
+            if not err:
+                try:
+                    ids, has_evidence = answer_signals(body, expected)
+                except ValueError:
+                    err = 'bad_payload'
             # A source ID plus a literal unit match is an observable signal only.
             # Neither a 2xx response nor this proxy scores factual correctness.
             source_hit = mapping[q['target']] in ids
             minute_hit = bool(re.search(rf"(?<![.\d]){q['minutes']}\s+minutes?\b", str(body.get('answer','')), re.I))
             row=dict(i=i,ms=ms,pair_ms=both,error=err,search_error=s['error'],cached=s.get('cached'),
-                     source_hit=source_hit, minute_hit=minute_hit, first_ms=min(ms,s['ms']),
+                     source_hit=source_hit, minute_hit=minute_hit, has_evidence=has_evidence,
+                     first_ms=min(answer_elapsed,s['elapsed_ms']),
                      answer_id=body.get('answer_id'),model_used=body.get('model_used'),tokens=body.get('tokens_used'))
             record('pair',**row)
             return row
@@ -165,7 +197,8 @@ async def measure(a, client, docs, queries, log):
         save(out/'paired.json',dict(attempts=len(paired),both_http_ok=len(ok),
            http_or_schema_failures=sum(bool(r['error']) for r in paired),
            search_failures=sum(bool(r['search_error']) for r in paired),
-           source_and_minutes=sum(r['source_hit'] and r['minute_hit'] for r in ok),
+           without_evidence=sum(not r['has_evidence'] for r in ok),
+           source_and_minutes=sum(r['has_evidence'] and r['source_hit'] and r['minute_hit'] for r in ok),
            first_response=stats([r['first_ms'] for r in ok]),
            answer=stats([r['ms'] for r in ok]),both=stats([r['pair_ms'] for r in ok])))
         if len(ok) != len(paired):

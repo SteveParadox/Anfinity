@@ -77,6 +77,14 @@ class EvidenceTests(unittest.TestCase):
                 self.check_pair(x, y, False)
         self.check_pair('Alerts enabled.', 'Alerts disabled.', False, same_doc=True)
 
+    def test_questions_and_negated_actions(self):
+        self.check_pair('Alerts enabled?', 'Alerts disabled.', False)
+        self.check_pair('The timeout is 5 minutes?', 'The timeout is 7 minutes.', False)
+        self.check_pair('Can I edit? Alerts enabled.', 'Alerts disabled.', True)
+        self.check_pair('Operators can turn alerts on.', 'Operators cannot turn alerts on.', True)
+        self.check_pair('Alerts must be enabled.', 'Alerts must not be enabled.', True)
+        self.check_pair('Alerts must be enabled.', 'Alerts must be disabled.', True)
+
     def test_generator_path(self):
         gen = AnswerGenerator()
         pair = [chunk('a', 'Alerts enabled.'), chunk('b', 'Alerts disabled.')]
@@ -113,6 +121,31 @@ class CandidateTests(unittest.TestCase):
             call = self.store.search_similar.call_args.kwargs
             self.assertEqual((call['workspace_id'], call['collection_name'], call['limit']),
                              (str(self.ws), collection, 12))
+
+    def test_malformed_neighbors_do_not_reach_ranking(self):
+        bad = [{**self.payload, 'chunk_id': 'missing-scope'},
+               {**self.payload, 'chunk_id': 'bad-text', 'chunk_text': {'value': 'dispatch'}},
+               {**self.payload, 'chunk_id': 'bad-count', 'token_count': -1}]
+        del bad[0]['workspace_id']
+        self.store.search_similar.return_value = [dict(payload=p, similarity=.99) for p in bad] + [self.good]
+        rows, _ = fetch_candidates(self.embed, self.store, variants=['dispatch'],
+            workspace_id=str(self.ws), collection_name=str(self.ws), top_k=3, score_threshold=.35)
+        self.assertEqual([row.chunk_id for row in rows], ['c'])
+
+    def test_unavailable_is_distinct_from_no_hits(self):
+        self.store.search_similar.return_value = []
+        for reader in (rag.RAGRetriever(), top.TopKRetriever(None)):
+            self.store.search_similar.side_effect = None
+            self.assertEqual(reader.retrieve('dispatch', self.ws).chunks, [])
+            self.store.search_similar.side_effect = TimeoutError('offline')
+            with self.assertRaises(RuntimeError):
+                reader.retrieve('dispatch', self.ws)
+
+    def test_nonfinite_embedding(self):
+        self.embed.embed_query.return_value = [1, 2, float('nan')]
+        with self.assertRaises(RuntimeError):
+            top.TopKRetriever(None).retrieve('dispatch', self.ws)
+        self.store.search_similar.assert_not_called()
 
     def test_strict_threshold(self):
         result = top.TopKRetriever(None).retrieve('dispatch', self.ws, similarity_threshold=.92)

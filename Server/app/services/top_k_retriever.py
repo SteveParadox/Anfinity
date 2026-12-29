@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.services.embeddings import get_embedding_service
-from app.services.retrieval_candidates import fetch_candidates
+from app.services.retrieval_candidates import fetch_candidates, retrieval_clients
 from app.services.vector_db import get_vector_db_client
 
 logger = logging.getLogger(__name__)
@@ -82,8 +82,9 @@ class TopKRetriever:
         """
         self.top_k = min(top_k, 20)
         self.similarity_threshold = similarity_threshold
-        self.embedding_service = get_embedding_service()
-        self.vector_db = get_vector_db_client(embedding_dim=self.embedding_service.get_dimension())
+        self.embedding_service, self.vector_db = retrieval_clients(
+            get_embedding_service, get_vector_db_client,
+        )
         self.db = db  # Retained for compatibility. Vector reads never use the SQL session.
 
     def retrieve(
@@ -127,50 +128,38 @@ class TopKRetriever:
 
         logger.info(f"Retrieving top {top_k} chunks for query: '{query[:50]}...'")
 
-        try:
-            candidates, embedding_dim = fetch_candidates(
-                self.embedding_service, self.vector_db,
-                variants=[query], workspace_id=workspace_id_str,
-                collection_name=workspace_id_str, top_k=top_k,
-                score_threshold=max(threshold - self.THRESHOLD_BUFFER, self.MIN_EXPANDED_THRESHOLD),
-                resolve_version=True,
-            )
-            # Keep the public top-k DTO, including its positional constructor and to_dict().
-            retrieved_chunks = [RetrievedChunk(**vars(chunk)) for chunk in candidates]
-            retrieved_chunks = self._rerank_and_filter(query, retrieved_chunks, top_k, threshold)
-            retrieved_chunks = self._apply_document_cap(retrieved_chunks, top_k)
+        candidates, embedding_dim = fetch_candidates(
+            self.embedding_service, self.vector_db,
+            variants=[query], workspace_id=workspace_id_str,
+            collection_name=workspace_id_str, top_k=top_k,
+            score_threshold=max(threshold - self.THRESHOLD_BUFFER, self.MIN_EXPANDED_THRESHOLD),
+            resolve_version=True,
+        )
+        # Keep the public top-k DTO, including its positional constructor and to_dict().
+        retrieved_chunks = [RetrievedChunk(**vars(chunk)) for chunk in candidates]
+        retrieved_chunks = self._rerank_and_filter(query, retrieved_chunks, top_k, threshold)
+        retrieved_chunks = self._apply_document_cap(retrieved_chunks, top_k)
 
-            avg_similarity = (
-                sum(c.similarity for c in retrieved_chunks) / len(retrieved_chunks)
-                if retrieved_chunks else 0.0
-            )
+        avg_similarity = (
+            sum(c.similarity for c in retrieved_chunks) / len(retrieved_chunks)
+            if retrieved_chunks else 0.0
+        )
 
-            retrieval_time_ms = (time.time() - start_time) * 1000
+        retrieval_time_ms = (time.time() - start_time) * 1000
 
-            logger.info(
-                "✓ Retrieved %d chunks (avg_similarity=%.4f, time=%.1fms)",
-                len(retrieved_chunks), avg_similarity, retrieval_time_ms,
-            )
+        logger.info(
+            "✓ Retrieved %d chunks (avg_similarity=%.4f, time=%.1fms)",
+            len(retrieved_chunks), avg_similarity, retrieval_time_ms,
+        )
 
-            return RetrievalResult(
-                chunks=retrieved_chunks,
-                total_retrieved=len(retrieved_chunks),
-                average_similarity=avg_similarity,
-                query_embedding_dim=embedding_dim,
-                retrieval_time_ms=retrieval_time_ms,
-                workspace_id=workspace_id_str
-            )
-
-        except Exception as e:
-            logger.error(
-                "Error during retrieval for workspace=%s query=%s: %s",
-                workspace_id_str,
-                query[:120],
-                e,
-                exc_info=True,
-            )
-            return self._empty_result(workspace_id_str, start_time)
-
+        return RetrievalResult(
+            chunks=retrieved_chunks,
+            total_retrieved=len(retrieved_chunks),
+            average_similarity=avg_similarity,
+            query_embedding_dim=embedding_dim,
+            retrieval_time_ms=retrieval_time_ms,
+            workspace_id=workspace_id_str
+        )
 
     def _tokenize(self, text: str) -> List[str]:
         return [
