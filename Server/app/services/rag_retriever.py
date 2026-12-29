@@ -6,39 +6,13 @@ from dataclasses import dataclass
 from statistics import mean
 from uuid import UUID
 
-logger = logging.getLogger(__name__)
-
 from app.services.embeddings import get_embedding_service
 from app.services.retrieval_relevance import analyze_chunk_relevance, analyze_query_intent
 from app.services.vector_db import get_vector_db_client
-try:
-    from app.ingestion.source_locations import enrich_citation_metadata
-except Exception:  # pragma: no cover - isolated tests stub the app package
-    def enrich_citation_metadata(metadata, *, document_title=None, source_type=None):
-        enriched = dict(metadata or {})
-        if source_type and not enriched.get("source_type"):
-            enriched["source_type"] = source_type
-        if document_title and not enriched.get("source_file_name"):
-            enriched["source_file_name"] = document_title
-        enriched.setdefault("citation_label", str(enriched.get("source_file_name") or document_title or "Untitled Document"))
-        enriched.setdefault("source_location", {"citation_label": enriched["citation_label"]})
-        return enriched
+from app.services.retrieval_candidates import RetrievedChunk, fetch_candidates, retrieval_clients
 
 
-@dataclass
-class RetrievedChunk:
-    """Retrieved chunk with metadata."""
-    chunk_id: str
-    document_id: str
-    text: str
-    similarity: float
-    chunk_index: int
-    source_type: str
-    metadata: Dict[str, Any]
-    document_title: str = ""
-    token_count: int = 0
-    context_before: Optional[str] = None
-    context_after: Optional[str] = None
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -84,8 +58,9 @@ class RAGRetriever:
         top_k: int = 10,
         max_documents: int = 5
     ):
-        self.embedding_service = get_embedding_service()
-        self.vector_db = get_vector_db_client()
+        self.embedding_service, self.vector_db = retrieval_clients(
+            get_embedding_service, get_vector_db_client,
+        )
         self.similarity_threshold = similarity_threshold
         self.top_k = top_k
         self.max_documents = max_documents
@@ -103,146 +78,48 @@ class RAGRetriever:
         workspace_id_str = str(workspace_id)
         collection_name = collection_name or workspace_id_str
 
-        try:
-            query_variants = self._expand_query_variants(query)
-            candidate_limit = max(top_k * 3, 12)
-            candidates: List[RetrievedChunk] = []
-            seen_chunk_ids: Set[str] = set()
+        query_variants = self._expand_query_variants(query)
+        candidates, _ = fetch_candidates(
+            self.embedding_service, self.vector_db,
+            variants=query_variants,
+            workspace_id=workspace_id_str,
+            collection_name=collection_name,
+            top_k=top_k,
+            score_threshold=max(self.similarity_threshold - 0.05, 0.30),
+        )
 
-            for idx, variant in enumerate(query_variants):
-                query_vector = self.embedding_service.embed_query(variant)
-                expected_dim = self.embedding_service.get_dimension()
-                if len(query_vector) != expected_dim:
-                    raise RuntimeError(
-                        f"Query embedding dimension mismatch: "
-                        f"got {len(query_vector)}D, expected {expected_dim}D."
-                    )
-
-                raw_results = self.vector_db.search_similar(
-                    collection_name=collection_name,
-                    query_vector=query_vector,
-                    workspace_id=workspace_id_str,
-                    limit=candidate_limit,
-                    # Allow slight buffer for edge cases, but don't pull in garbage
-                    score_threshold=max(self.similarity_threshold - 0.05, 0.30),
-                )
-
-                for result in raw_results:
-                    payload = result.get("payload", {})
-                    chunk_id_raw = payload.get("chunk_id")
-                    if not chunk_id_raw:
-                        logger.warning(
-                            "Skipping vector result without chunk_id: result_id=%s",
-                            result.get("id"),
-                        )
-                        continue
-
-                    chunk_id = str(chunk_id_raw).strip()
-                    if not chunk_id:
-                        logger.warning(
-                            "Skipping vector result with blank chunk_id: result_id=%s",
-                            result.get("id"),
-                        )
-                        continue
-
-                    document_id = str(payload.get("document_id") or "").strip()
-                    if not document_id:
-                        logger.warning(
-                            "Skipping vector result without document_id: chunk_id=%s result_id=%s",
-                            chunk_id,
-                            result.get("id"),
-                        )
-                        continue
-
-                    similarity = float(result.get("similarity", 0.0))
-                    if chunk_id in seen_chunk_ids:
-                        for existing in candidates:
-                            if existing.chunk_id == chunk_id and similarity > existing.similarity:
-                                existing.similarity = similarity
-                                existing.metadata = dict(existing.metadata or {})
-                                existing.metadata["best_variant"] = variant
-                                existing.metadata["variant_rank"] = idx
-                        continue
-
-                    seen_chunk_ids.add(chunk_id)
-                    text = payload.get("text") or payload.get("chunk_text") or payload.get("text_preview", "")
-                    metadata = enrich_citation_metadata(
-                        payload.get("metadata") or {},
-                        document_title=payload.get("document_title", ""),
-                        source_type=payload.get("source_type", "unknown"),
-                    )
-                    metadata.update(
-                        {
-                            "chunk_id": chunk_id,
-                            "document_id": document_id,
-                            "chunk_index": payload.get("chunk_index", 0),
-                            "document_title": payload.get("document_title", ""),
-                        }
-                    )
-
-                    chunk = RetrievedChunk(
-                        chunk_id=chunk_id,
-                        document_id=document_id,
-                        text=text,
-                        similarity=similarity,
-                        chunk_index=payload.get("chunk_index", 0),
-                        source_type=payload.get("source_type", "unknown"),
-                        metadata=metadata,
-                        document_title=payload.get("document_title", ""),
-                        token_count=payload.get("token_count", 0) or 0,
-                        context_before=payload.get("context_before"),
-                        context_after=payload.get("context_after"),
-                    )
-                    chunk.metadata["best_variant"] = variant
-                    chunk.metadata["variant_rank"] = idx
-                    candidates.append(chunk)
-
-            if not candidates:
-                return RagResult(
-                    chunks=[],
-                    avg_similarity=0,
-                    unique_documents=0,
-                    confidence=0,
-                    query_variants=query_variants,
-                    discarded_chunks=[],
-                )
-
-            reranked_chunks, discarded_chunks = self._rerank_with_fallbacks(
-                query=query,
-                chunks=candidates,
-                top_k=top_k,
-            )
-
-            logger.info(
-                f"RAG retrieval: query='{query[:50]}' candidates={len(candidates)} "
-                f"reranked={len(reranked_chunks)} discarded={len(discarded_chunks)}"
-            )
-
-            diverse_chunks = self._apply_diversity_cap(reranked_chunks, top_k=top_k)
-            confidence = self._compute_confidence(diverse_chunks, query=query)
-
-            return RagResult(
-                chunks=diverse_chunks,
-                avg_similarity=mean([c.similarity for c in diverse_chunks]) if diverse_chunks else 0,
-                unique_documents=len(set(c.document_id for c in diverse_chunks)),
-                confidence=confidence,
-                query_variants=query_variants,
-                discarded_chunks=discarded_chunks,
-            )
-
-        except Exception as e:
-            error_msg = str(e)
-            if "embedding" in error_msg.lower() or "provider" in error_msg.lower():
-                logger.error("Embedding service failed during RAG retrieval: %s", e)
-                raise
-
-            logger.warning("Non-embedding error in RAG retrieval: %s", e)
+        if not candidates:
             return RagResult(
                 chunks=[],
                 avg_similarity=0,
                 unique_documents=0,
                 confidence=0,
+                query_variants=query_variants,
+                discarded_chunks=[],
             )
+
+        reranked_chunks, discarded_chunks = self._rerank_with_fallbacks(
+            query=query,
+            chunks=candidates,
+            top_k=top_k,
+        )
+
+        logger.info(
+            f"RAG retrieval: query='{query[:50]}' candidates={len(candidates)} "
+            f"reranked={len(reranked_chunks)} discarded={len(discarded_chunks)}"
+        )
+
+        diverse_chunks = self._apply_diversity_cap(reranked_chunks, top_k=top_k)
+        confidence = self._compute_confidence(diverse_chunks, query=query)
+
+        return RagResult(
+            chunks=diverse_chunks,
+            avg_similarity=mean([c.similarity for c in diverse_chunks]) if diverse_chunks else 0,
+            unique_documents=len(set(c.document_id for c in diverse_chunks)),
+            confidence=confidence,
+            query_variants=query_variants,
+            discarded_chunks=discarded_chunks,
+        )
 
     def _expand_query_variants(self, query: str) -> List[str]:
         """Generate grounded query variants.

@@ -429,6 +429,7 @@ export interface SearchResponse {
   total: number;
   took_ms: number;
   cached?: boolean;
+  degraded?: boolean;
   search_log_id?: string | null;
 }
 
@@ -518,6 +519,7 @@ class ApiClient {
   private token: string | null;
   private logger: RequestLogger;
   private abortControllers: Map<string, AbortController> = new Map();
+  private authRevision = 0;
   private inFlightGets: Map<string, Promise<unknown>> = new Map();
   private responseCache: Map<string, { value: unknown; expiresAt: number }> = new Map();
 
@@ -603,6 +605,7 @@ class ApiClient {
   }
 
   private clearRequestCache(): void {
+    this.authRevision++;
     this.inFlightGets.clear();
     this.responseCache.clear();
   }
@@ -729,6 +732,12 @@ class ApiClient {
     const timeoutId = setTimeout(() => abortController.abort(), timeout);
     const { signal: requestSignal, cleanup: cleanupRequestSignal } = this.mergeAbortSignals(abortController, externalSignal);
 
+    const revision = this.authRevision;
+    const ensureCurrent = () => {
+      if (revision !== this.authRevision || requestSignal.aborted) {
+        throw Object.assign(new Error('Request cancelled'), { name: 'AbortError' });
+      }
+    };
     const executeRequest = async (): Promise<T> => {
       this.abortControllers.set(requestKey, abortController);
 
@@ -748,6 +757,7 @@ class ApiClient {
       }
 
       const fetcher = async () => {
+        ensureCurrent();
         const url = `${this.baseUrl}${endpoint}`;
         const response = await fetch(url, {
           ...fetchOptions,
@@ -755,14 +765,15 @@ class ApiClient {
           signal: requestSignal,
         });
 
-        return this.handleResponse<T>(response);
+        return this.handleResponse<T>(response, ensureCurrent);
       };
 
       const result = retries ? await this.retryRequest(fetcher, endpoint) : await fetcher();
+      ensureCurrent();
       const duration = performance.now() - startTime;
       this.logger.log(method, endpoint, 200, duration);
 
-      if (canShareGet && resolvedCacheTtl > 0) {
+      if (canShareGet && resolvedCacheTtl > 0 && this.inFlightGets.get(requestKey) === promise) {
         this.responseCache.set(requestKey, {
           value: result,
           expiresAt: Date.now() + resolvedCacheTtl,
@@ -774,11 +785,12 @@ class ApiClient {
       return result;
     };
 
-    const promise = executeRequest().catch((error) => {
+    const promise: Promise<T> = executeRequest().catch((error) => {
       clearTimeout(timeoutId);
       const duration = performance.now() - startTime;
 
       if (error instanceof Error && error.name === 'AbortError') {
+        if (externalSignal?.aborted || revision !== this.authRevision) throw error;
         const timeoutError = new ServerError(`Request timeout after ${timeout}ms`);
         this.logger.log(method, endpoint, undefined, duration, timeoutError.message);
         throw timeoutError;
@@ -797,8 +809,12 @@ class ApiClient {
     }).finally(() => {
       cleanupRequestSignal();
       clearTimeout(timeoutId);
-      this.abortControllers.delete(requestKey);
-      this.inFlightGets.delete(requestKey);
+      if (this.abortControllers.get(requestKey) === abortController) {
+        this.abortControllers.delete(requestKey);
+      }
+      if (canShareGet && this.inFlightGets.get(requestKey) === promise) {
+        this.inFlightGets.delete(requestKey);
+      }
     });
 
     if (canShareGet) {
@@ -811,7 +827,7 @@ class ApiClient {
   /**
    * Handle API responses
    */
-  private async handleResponse<T>(response: Response): Promise<T> {
+  private async handleResponse<T>(response: Response, ensureCurrent: () => void): Promise<T> {
     const contentType = response.headers.get('content-type');
     let body: any;
 
@@ -821,6 +837,8 @@ class ApiClient {
       body = await response.text();
     }
 
+    // A delayed 401 from an earlier session must not clear the current one.
+    ensureCurrent();
     if (!response.ok) {
       throw this.buildApiError(response.status, body);
     }
@@ -1596,6 +1614,7 @@ class ApiClient {
     workspaceId: string,
     options?: {
       limit?: number;
+      signal?: AbortSignal;
       filters?: {
         tags?: string[];
         date_from?: string;
@@ -1623,7 +1642,10 @@ class ApiClient {
       queryParams.append('source_type', options.filters.source_type);
     }
 
-    return this.request(`/search/semantic?${queryParams.toString()}`);
+    return this.request(`/search/semantic?${queryParams.toString()}`, {
+      signal: options?.signal,
+      cacheTtl: 0, // Each execution needs a fresh search log ID, even for a server cache hit.
+    });
   }
 
   async logSearchClick(
@@ -1803,6 +1825,7 @@ class ApiClient {
       method: 'POST',
       body: JSON.stringify(payload),
       signal: options?.signal,
+      retries: false, // The server can persist a query before the response fails.
       timeout: 300000, // 300s for RAG queries (180s backend LLM + 30s retrieval + 90s buffer for slow Ollama)
     });
   }

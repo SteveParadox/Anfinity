@@ -1,6 +1,7 @@
 """Semantic search API endpoints."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -15,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.services.retrieval_candidates import RetrievalUnavailable
 from app.core.auth import WorkspaceContext, get_current_active_user, get_workspace_context
 from app.core.permissions import ensure_workspace_permission
 from app.database.models import User as DBUser
@@ -96,6 +98,7 @@ class SemanticSearchResponse(BaseModel):
     total: int
     took_ms: int
     cached: bool = False
+    degraded: bool = False
     search_log_id: Optional[str] = None
 
 
@@ -128,7 +131,7 @@ def _build_cache_key(user_id: UUID, workspace_id: UUID, query: str, filters: Dic
         sort_keys=True,
         default=str,
     )
-    return f"search:v3:{hashlib.sha256(payload.encode()).hexdigest()}"
+    return f"search:v4:{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
 async def _run_semantic_search(
@@ -139,7 +142,7 @@ async def _run_semantic_search(
     workspace_ctx: WorkspaceContext,
     db: AsyncSession,
 ) -> SemanticSearchResponse:
-    start_time = time.time()
+    start_time = time.perf_counter()
     rc = await get_redis()
     cache_key = _build_cache_key(current_user.id, workspace_ctx.workspace_id, query, filters, limit)
 
@@ -148,7 +151,7 @@ async def _run_semantic_search(
             raw = await rc.get(cache_key)
             if raw:
                 data = json.loads(raw)
-                service = get_semantic_search_service()
+                service = await asyncio.to_thread(get_semantic_search_service)
                 cached_results = [SemanticSearchResult.from_dict(item) for item in data.get("results", [])]
                 search_log_id = await service.log_search_execution(
                     db=db,
@@ -156,7 +159,7 @@ async def _run_semantic_search(
                     workspace_id=workspace_ctx.workspace_id,
                     query=query,
                     results=cached_results,
-                    search_duration_ms=0,
+                    search_duration_ms=int((time.perf_counter() - start_time) * 1000),
                     retrieval_metadata={
                         "strategy": "cached_response",
                         "top_k": limit,
@@ -164,6 +167,7 @@ async def _run_semantic_search(
                         "cache_hit": True,
                     },
                 )
+                data["took_ms"] = int((time.perf_counter() - start_time) * 1000)
                 data["cached"] = True
                 data["search_log_id"] = search_log_id
                 log_session_query_metrics(db, "search.semantic.cached")
@@ -172,7 +176,7 @@ async def _run_semantic_search(
             logger.warning("Search cache read error: %s", exc)
 
     try:
-        service = get_semantic_search_service()
+        service = await asyncio.to_thread(get_semantic_search_service)
         execution = await service.search(
             workspace_id=workspace_ctx.workspace_id,
             user_id=current_user.id,
@@ -181,6 +185,9 @@ async def _run_semantic_search(
             filters=filters or None,
             db=db,
         )
+    except RetrievalUnavailable as exc:
+        logger.warning("Search dependency unavailable", exc_info=True)
+        raise HTTPException(status_code=503, detail="Search temporarily unavailable") from exc
     except Exception as exc:
         logger.error("Semantic search failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Search failed: {exc}") from exc
@@ -190,12 +197,12 @@ async def _run_semantic_search(
         "query": query,
         "results": [payload.model_dump() for payload in payloads],
         "total": len(payloads),
-        "took_ms": int((time.time() - start_time) * 1000),
         "cached": False,
+        "degraded": execution.strategy.endswith("_degraded"),
         "search_log_id": execution.search_log_id,
     }
 
-    if rc is not None:
+    if rc is not None and not response_data["degraded"]:
         try:
             cacheable_response = dict(response_data)
             cacheable_response.pop("search_log_id", None)
@@ -203,6 +210,7 @@ async def _run_semantic_search(
         except Exception as exc:
             logger.warning("Search cache write error: %s", exc)
 
+    response_data["took_ms"] = int((time.perf_counter() - start_time) * 1000)
     log_session_query_metrics(db, "search.semantic")
     return SemanticSearchResponse(**response_data)
 

@@ -8,27 +8,9 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-# FIX B5: removed `from app.ingestion.embedder import Embedder` — that class
-# has its own provider initialisation path that can diverge from the
-# EmbeddingService singleton (different model, different dimension), which
-# would silently corrupt Qdrant searches against the wrong-sized collection.
-# Use the shared singleton instead so the embed model is always identical to
-# what wrote the vectors.
 from app.services.embeddings import get_embedding_service
+from app.services.retrieval_candidates import fetch_candidates, retrieval_clients
 from app.services.vector_db import get_vector_db_client
-from app.config import settings
-try:
-    from app.ingestion.source_locations import enrich_citation_metadata
-except Exception:  # pragma: no cover - isolated tests stub the app package
-    def enrich_citation_metadata(metadata, *, document_title=None, source_type=None):
-        enriched = dict(metadata or {})
-        if source_type and not enriched.get("source_type"):
-            enriched["source_type"] = source_type
-        if document_title and not enriched.get("source_file_name"):
-            enriched["source_file_name"] = document_title
-        enriched.setdefault("citation_label", str(enriched.get("source_file_name") or document_title or "Untitled Document"))
-        enriched.setdefault("source_location", {"citation_label": enriched["citation_label"]})
-        return enriched
 
 logger = logging.getLogger(__name__)
 
@@ -77,22 +59,13 @@ class RetrievalResult:
 
 
 class TopKRetriever:
+    """Strict threshold and recency policy over the shared RAG candidate pipeline."""
     STOPWORDS = {"the", "a", "an", "and", "or", "to", "of", "for", "in", "on", "with", "is", "are", "was", "were", "be", "this", "that", "what", "which", "who", "when", "where", "why", "how"}
     TECHNICAL_TERMS = {"ai", "llm", "embedding", "embeddings", "model", "models", "semantic", "search", "timeout", "latency", "retrieval", "qdrant", "ollama", "phi", "token", "sql", "python"}
-    CANDIDATE_MULTIPLIER = 3
-    MIN_CANDIDATE_LIMIT = 12
     MIN_EXPANDED_THRESHOLD = 0.32
     THRESHOLD_BUFFER = 0.15
     MAX_CHUNKS_PER_DOCUMENT = 2
     RECENCY_HALF_LIFE_DAYS = 30.0
-    """Top-K chunk retriever using semantic similarity.
-
-    STEP 3 Implementation:
-    1. Embed query using the shared EmbeddingService singleton (same model as chunks)
-    2. Search vector DB with workspace filtering
-    3. Retrieve top K (10-15) nearest neighbors
-    4. Return with similarity scores and metadata
-    """
 
     def __init__(
         self,
@@ -107,28 +80,12 @@ class TopKRetriever:
             top_k: Number of top chunks to retrieve (10-15 recommended)
             similarity_threshold: Minimum similarity threshold (0.0 = disabled)
         """
-        self.db = db
         self.top_k = min(top_k, 20)
         self.similarity_threshold = similarity_threshold
-
-        # FIX B5: use the shared EmbeddingService singleton.
-        # This guarantees the query embedding uses the exact same model and
-        # dimension as the embeddings that were written to Qdrant by the
-        # ingestion pipeline.
-        self.embedding_service = get_embedding_service()
-
-        # Pass the actual active dimension so VectorDBClient constructs
-        # (or validates) the collection with the right size.
-        self.vector_db = get_vector_db_client(
-            embedding_dim=self.embedding_service.get_dimension()
+        self.embedding_service, self.vector_db = retrieval_clients(
+            get_embedding_service, get_vector_db_client,
         )
-
-        logger.info(
-            "TopKRetriever initialized: top_k=%d, provider=%s, dim=%d",
-            self.top_k,
-            settings.EMBEDDING_PROVIDER,
-            self.embedding_service.get_dimension(),
-        )
+        self.db = db  # Retained for compatibility. Vector reads never use the SQL session.
 
     def retrieve(
         self,
@@ -171,139 +128,38 @@ class TopKRetriever:
 
         logger.info(f"Retrieving top {top_k} chunks for query: '{query[:50]}...'")
 
-        try:
-            # Step 1: Embed query using the shared singleton.
-            # FIX B5: was `self.embedder._provider.embed([query])[0]` which
-            # bypassed all EmbeddingService validation and could produce a
-            # vector of a different dimension if the Embedder was initialised
-            # with a different provider config.
-            logger.debug(
-                "Embedding query with %s (dim=%d)...",
-                settings.EMBEDDING_PROVIDER,
-                self.embedding_service.get_dimension(),
-            )
-            query_embedding = self.embedding_service.embed_query(query)
-            # embed_text raises RuntimeError on failure; no silent empty-vector
-            # path exists, so we only need to guard against an unexpected None.
-            if not query_embedding:
-                logger.error("embed_text returned empty vector unexpectedly")
-                return self._empty_result(workspace_id_str, start_time)
+        candidates, embedding_dim = fetch_candidates(
+            self.embedding_service, self.vector_db,
+            variants=[query], workspace_id=workspace_id_str,
+            collection_name=workspace_id_str, top_k=top_k,
+            score_threshold=max(threshold - self.THRESHOLD_BUFFER, self.MIN_EXPANDED_THRESHOLD),
+            resolve_version=True,
+        )
+        # Keep the public top-k DTO, including its positional constructor and to_dict().
+        retrieved_chunks = [RetrievedChunk(**vars(chunk)) for chunk in candidates]
+        retrieved_chunks = self._rerank_and_filter(query, retrieved_chunks, top_k, threshold)
+        retrieved_chunks = self._apply_document_cap(retrieved_chunks, top_k)
 
-            embedding_dim = len(query_embedding)
-            logger.debug(f"Query embedding generated: {embedding_dim} dimensions")
+        avg_similarity = (
+            sum(c.similarity for c in retrieved_chunks) / len(retrieved_chunks)
+            if retrieved_chunks else 0.0
+        )
 
-            # Step 2: Search vector DB with workspace filtering
-            collection_name = self.vector_db.resolve_collection_name(
-                workspace_id_str,
-                embedding_dim=embedding_dim,
-            )
+        retrieval_time_ms = (time.time() - start_time) * 1000
 
-            logger.debug(
-                "Searching Qdrant collection '%s' with threshold %s...",
-                collection_name,
-                threshold,
-            )
+        logger.info(
+            "✓ Retrieved %d chunks (avg_similarity=%.4f, time=%.1fms)",
+            len(retrieved_chunks), avg_similarity, retrieval_time_ms,
+        )
 
-            vector_results = self.vector_db.search_similar(
-                collection_name=collection_name,
-                query_vector=query_embedding,
-                workspace_id=workspace_id_str,
-                limit=max(top_k * self.CANDIDATE_MULTIPLIER, self.MIN_CANDIDATE_LIMIT),
-                score_threshold=max(threshold - self.THRESHOLD_BUFFER, self.MIN_EXPANDED_THRESHOLD)
-            )
-
-            logger.info(f"Vector DB returned {len(vector_results)} results")
-
-            # Step 3: Convert to RetrievedChunk objects with full metadata
-            retrieved_chunks = []
-
-            for i, result in enumerate(vector_results):
-                try:
-                    payload = result.get("payload", {})
-                    similarity = result.get("similarity", 0.0)
-                    chunk_id = str(payload.get("chunk_id") or "").strip()
-                    document_id = str(payload.get("document_id") or "").strip()
-                    if not chunk_id:
-                        logger.warning(
-                            "Skipping vector result without chunk_id: result_id=%s",
-                            result.get("id"),
-                        )
-                        continue
-                    if not document_id:
-                        logger.warning(
-                            "Skipping vector result without document_id: chunk_id=%s result_id=%s",
-                            chunk_id,
-                            result.get("id"),
-                        )
-                        continue
-
-                    metadata = enrich_citation_metadata(
-                        payload.get("metadata") or {},
-                        document_title=payload.get("document_title", "Unknown"),
-                        source_type=payload.get("source_type", "unknown"),
-                    )
-
-                    chunk = RetrievedChunk(
-                        chunk_id=chunk_id,
-                        document_id=document_id,
-                        similarity=similarity,
-                        text=payload.get("text") or payload.get("chunk_text") or payload.get("text_preview", ""),
-                        source_type=payload.get("source_type", "unknown"),
-                        chunk_index=payload.get("chunk_index", 0),
-                        document_title=payload.get("document_title", "Unknown"),
-                        token_count=payload.get("token_count", 0),
-                        context_before=payload.get("context_before"),
-                        context_after=payload.get("context_after"),
-                        metadata=metadata,
-                    )
-                    chunk.metadata = dict(chunk.metadata or {})
-                    chunk.metadata["retrieval_collection"] = collection_name
-                    chunk.metadata["vector_similarity"] = round(similarity, 4)
-
-                    retrieved_chunks.append(chunk)
-                    logger.debug(
-                        "  [%d] chunk_id=%s similarity=%.4f doc=%s",
-                        i + 1, chunk.chunk_id, chunk.similarity, chunk.document_title,
-                    )
-
-                except Exception as e:
-                    logger.error(f"Error processing result {i}: {e}")
-                    continue
-
-            retrieved_chunks = self._rerank_and_filter(query, retrieved_chunks, top_k, threshold)
-            retrieved_chunks = self._apply_document_cap(retrieved_chunks, top_k)
-
-            avg_similarity = (
-                sum(c.similarity for c in retrieved_chunks) / len(retrieved_chunks)
-                if retrieved_chunks else 0.0
-            )
-
-            retrieval_time_ms = (time.time() - start_time) * 1000
-
-            logger.info(
-                "✓ Retrieved %d chunks (avg_similarity=%.4f, time=%.1fms)",
-                len(retrieved_chunks), avg_similarity, retrieval_time_ms,
-            )
-
-            return RetrievalResult(
-                chunks=retrieved_chunks,
-                total_retrieved=len(retrieved_chunks),
-                average_similarity=avg_similarity,
-                query_embedding_dim=embedding_dim,
-                retrieval_time_ms=retrieval_time_ms,
-                workspace_id=workspace_id_str
-            )
-
-        except Exception as e:
-            logger.error(
-                "Error during retrieval for workspace=%s query=%s: %s",
-                workspace_id_str,
-                query[:120],
-                e,
-                exc_info=True,
-            )
-            return self._empty_result(workspace_id_str, start_time)
-
+        return RetrievalResult(
+            chunks=retrieved_chunks,
+            total_retrieved=len(retrieved_chunks),
+            average_similarity=avg_similarity,
+            query_embedding_dim=embedding_dim,
+            retrieval_time_ms=retrieval_time_ms,
+            workspace_id=workspace_id_str
+        )
 
     def _tokenize(self, text: str) -> List[str]:
         return [
@@ -502,6 +358,10 @@ class TopKRetriever:
 
         result.chunks = result.chunks[:top_k or self.top_k]
         result.total_retrieved = len(result.chunks)
+        result.average_similarity = (
+            sum(c.similarity for c in result.chunks) / result.total_retrieved
+            if result.total_retrieved else 0.0
+        )
 
         return result
 
