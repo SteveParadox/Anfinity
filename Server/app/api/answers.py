@@ -1,6 +1,7 @@
 """STEP 4: Answer Generation API endpoints. STEP 7: Output Structure. STEP 8: Feedback Loop."""
 
 from datetime import datetime, timezone
+import asyncio
 import logging
 import time
 from typing import Any, Dict, List, Optional
@@ -483,7 +484,8 @@ async def _get_retrieved_chunks(
         from app.services.top_k_retriever import get_top_k_retriever
 
         retriever = get_top_k_retriever(db=db, top_k=top_k, similarity_threshold=similarity_threshold)
-        result = retriever.retrieve(
+        result = await asyncio.to_thread(
+            retriever.retrieve,
             query=query,
             workspace_id=workspace_id,
             top_k=top_k,

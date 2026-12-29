@@ -139,7 +139,7 @@ async def _run_semantic_search(
     workspace_ctx: WorkspaceContext,
     db: AsyncSession,
 ) -> SemanticSearchResponse:
-    start_time = time.time()
+    start_time = time.perf_counter()
     rc = await get_redis()
     cache_key = _build_cache_key(current_user.id, workspace_ctx.workspace_id, query, filters, limit)
 
@@ -156,7 +156,7 @@ async def _run_semantic_search(
                     workspace_id=workspace_ctx.workspace_id,
                     query=query,
                     results=cached_results,
-                    search_duration_ms=0,
+                    search_duration_ms=int((time.perf_counter() - start_time) * 1000),
                     retrieval_metadata={
                         "strategy": "cached_response",
                         "top_k": limit,
@@ -164,6 +164,7 @@ async def _run_semantic_search(
                         "cache_hit": True,
                     },
                 )
+                data["took_ms"] = int((time.perf_counter() - start_time) * 1000)
                 data["cached"] = True
                 data["search_log_id"] = search_log_id
                 log_session_query_metrics(db, "search.semantic.cached")
@@ -190,7 +191,6 @@ async def _run_semantic_search(
         "query": query,
         "results": [payload.model_dump() for payload in payloads],
         "total": len(payloads),
-        "took_ms": int((time.time() - start_time) * 1000),
         "cached": False,
         "search_log_id": execution.search_log_id,
     }
@@ -203,6 +203,7 @@ async def _run_semantic_search(
         except Exception as exc:
             logger.warning("Search cache write error: %s", exc)
 
+    response_data["took_ms"] = int((time.perf_counter() - start_time) * 1000)
     log_session_query_metrics(db, "search.semantic")
     return SemanticSearchResponse(**response_data)
 

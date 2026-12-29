@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Set, Tuple, Optional, Any
 from collections import defaultdict
 
+from app.services.evidence_conflicts import find_conflicts
+
 logger = logging.getLogger(__name__)
 
 
@@ -236,87 +238,15 @@ class RetrievalCrossChecker:
         chunks: List[Any],
         query: str = ""
     ) -> ConflictAnalysis:
-        """
-        Detect potential conflicts between chunks.
-        
-        Uses simple heuristics to find contradictions:
-        - Opposite keywords (e.g., "always" vs "never")
-        - Contradictory claims
-        - Numerical conflicts (e.g., different numbers for same fact)
-        
-        Args:
-            chunks: List of RetrievedChunk objects
-            query: Original query for context
-            
-        Returns:
-            ConflictAnalysis object
-        """
-        conflicts = []
-        conflict_keywords = set()
-        
-        if len(chunks) < 2:
-            return ConflictAnalysis(
-                has_conflicts=False,
-                conflict_count=0,
-                conflicts=[],
-                conflict_keywords=set()
-            )
-        
-        # Extract key terms from each chunk
-        chunk_texts = [(str(c.chunk_id), str(c.text).lower()) for c in chunks]
-        
-        # Simple conflict detection: Check for contradictory phrases
-        contradictions = [
-            ("always", "never"),
-            ("required", "optional"),
-            ("true", "false"),
-            ("yes", "no"),
-            ("must", "should not"),
-            ("guaranteed", "not guaranteed"),
-            ("correct", "incorrect"),
-            ("right", "wrong"),
-        ]
-        
-        conflicts_found = defaultdict(list)
-        
-        for i, (id1, text1) in enumerate(chunk_texts):
-            for id2, text2 in chunk_texts[i+1:]:
-                # Check for contradictory phrases
-                for term1, term2 in contradictions:
-                    has_term1_1 = term1 in text1
-                    has_term2_1 = term2 in text1
-                    has_term1_2 = term1 in text2
-                    has_term2_2 = term2 in text2
-                    
-                    # Potential conflict
-                    if (has_term1_1 and has_term2_2) or (has_term2_1 and has_term1_2):
-                        conflict_key = f"{id1}_vs_{id2}"
-                        if conflict_key not in conflicts_found:
-                            conflicts.append({
-                                "chunk1_id": id1,
-                                "chunk2_id": id2,
-                                "contradiction": (term1, term2),
-                                "text1_snippet": text1[:100],
-                                "text2_snippet": text2[:100]
-                            })
-                            conflicts_found[conflict_key] = True
-                            conflict_keywords.add(term1)
-                            conflict_keywords.add(term2)
-        
-        has_conflicts = len(conflicts) > 0
-        
-        if has_conflicts:
-            logger.warning(
-                f"Detected {len(conflicts)} potential conflicts between chunks"
-            )
-        
+        """Compare aligned claims once per pair of independent sources."""
+        conflicts = find_conflicts(chunks)
         return ConflictAnalysis(
-            has_conflicts=has_conflicts,
+            has_conflicts=bool(conflicts),
             conflict_count=len(conflicts),
             conflicts=conflicts,
-            conflict_keywords=conflict_keywords
+            conflict_keywords={term for item in conflicts for term in item["contradiction"]},
         )
-    
+
     def _generate_quality_issues(
         self,
         filtered_chunks: List[Any],

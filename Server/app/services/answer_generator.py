@@ -43,6 +43,7 @@ except Exception:  # pragma: no cover - isolated module-loading tests stub the a
     def source_location_payload(metadata, *, document_title=None):
         enriched = enrich_citation_metadata(metadata, document_title=document_title)
         return dict(enriched.get("source_location") or {"citation_label": enriched.get("citation_label")})
+from app.services.evidence_conflicts import find_conflicts
 from app.services.retrieval_cross_checker import RetrievalCrossChecker, RetrievalValidation
 from app.services.retrieval_relevance import analyze_chunk_relevance, analyze_query_intent
 from app.services.llm_service import LLMService, get_llm_service
@@ -1127,42 +1128,7 @@ ANSWER:"""
         return technical_query and (dialogue_markers >= 2 or prose_hits >= 2)
 
     def _detect_conflicts(self, chunks: List[RetrievedChunk]) -> Tuple[List[Dict[str, Any]], bool]:
-        conflicts: List[Dict[str, Any]] = []
-        contradiction_pairs = [
-            ("not", "is"),
-            ("cannot", "can"),
-            ("impossible", "possible"),
-            ("false", "true"),
-            ("no", "yes"),
-            ("disabled", "enabled"),
-            ("off", "on"),
-        ]
-
-        for i, chunk1 in enumerate(chunks):
-            for chunk2 in chunks[i + 1:]:
-                if chunk1.document_id == chunk2.document_id:
-                    continue
-                text1_lower = (chunk1.text or "").lower()
-                text2_lower = (chunk2.text or "").lower()
-                for neg_term, pos_term in contradiction_pairs:
-                    if (neg_term in text1_lower and pos_term not in text1_lower) and (
-                        pos_term in text2_lower and neg_term not in text2_lower
-                    ):
-                        conflict = {
-                            "chunk_ids": [chunk1.chunk_id, chunk2.chunk_id],
-                            "document_ids": [chunk1.document_id, chunk2.document_id],
-                            "documents": f"{chunk1.document_title} vs {chunk2.document_title}",
-                            "type": "contradiction",
-                            "description": (
-                                f"Potential contradiction: '{chunk1.document_title}' contains '{neg_term}' "
-                                f"while '{chunk2.document_title}' contains '{pos_term}'"
-                            ),
-                            "severity": "high",
-                            "chunk1_snippet": (chunk1.text or "")[:100],
-                            "chunk2_snippet": (chunk2.text or "")[:100],
-                        }
-                        if conflict not in conflicts:
-                            conflicts.append(conflict)
+        conflicts = find_conflicts(chunks)
         return conflicts, bool(conflicts)
 
 
