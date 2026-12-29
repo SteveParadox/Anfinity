@@ -1,4 +1,5 @@
-import { useState, useMemo, useEffect, useContext } from 'react';
+import { loadSearchPart, type SearchPart } from '@/lib/progressiveSearch';
+import { useRef, useState, useMemo, useEffect, useContext } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Search, Sparkles, Brain, Filter, Clock,
@@ -216,14 +217,36 @@ function confidenceLabel(confidence: string, score: number) {
 }
 
 export function SearchView() {
+  const authContext = useContext(AuthContext);
+  const workspaceId = authContext?.currentWorkspaceId;
+  const hasPermission = authContext?.hasPermission ?? (() => false);
+  const canUseSearch = Boolean(workspaceId && hasPermission(workspaceId, 'search', 'view'));
+  // A new workspace gets a fresh view, including its results and feedback.
+  return <WorkspaceSearch key={JSON.stringify([workspaceId, canUseSearch])}
+    workspaceId={workspaceId} canUseSearch={canUseSearch} />;
+}
+
+function WorkspaceSearch({ workspaceId, canUseSearch }: {
+  workspaceId?: string | null;
+  canUseSearch: boolean;
+}) {
   const [query, setQuery] = useState('');
-  const [isSearching, setIsSearching] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const [matches, setMatches] = useState<SearchPart<SemanticSearchResponsePayload> | null>(null);
+  const [answer, setAnswer] = useState<SearchPart<QueryResult> | null>(null);
+  const waitingForMatches = matches?.status === 'pending';
+  const waitingForAnswer = answer?.status === 'pending';
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const error = validationError || [
+    matches?.status === 'failed' && 'Semantic search is unavailable right now.',
+    answer?.status === 'failed' && 'Grounded answer generation is unavailable right now.',
+  ].filter(Boolean).join(' ');
   const [selectedResult, setSelectedResult] = useState<SearchDisplayResult | null>(null);
   const [activeFilters, setActiveFilters] = useState<string[]>([]);
-  const [semanticResults, setSemanticResults] = useState<SemanticResult[]>([]);
-  const [searchLogId, setSearchLogId] = useState<string | null>(null);
-  const [queryResults, setQueryResults] = useState<QueryResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const semanticResults = useMemo(() => matches?.status === 'ready' ? matches.value.results : [], [matches]);
+  const searchLogId = matches?.status === 'ready' ? matches.value.search_log_id ?? null : null;
+  const queryResults = answer?.status === 'ready' ? answer.value : null;
   const [notes, setNotes] = useState<Note[]>([]);
   
   // Feedback state (separate per output)
@@ -253,11 +276,7 @@ export function SearchView() {
   } | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   
-  const authContext = useContext(AuthContext);
-  const workspaceId = authContext?.currentWorkspaceId;
-  const hasPermission = authContext?.hasPermission ?? (() => false);
-  const canUseSearch = Boolean(workspaceId && hasPermission(workspaceId, 'search', 'view'));
-const { user: productSettings } = useProductSettings();
+  const { user: productSettings } = useProductSettings();
   const smartHighlightsEnabled = Boolean(productSettings?.settings?.ai_search?.smart_highlights ?? true);
   const showSimilarityEvidence = Boolean(productSettings?.settings?.ai_search?.show_similarity_scores ?? true);
   const defaultSearchTopK = clampSearchTopK(productSettings?.settings?.ai_search?.default_top_k ?? 6);
@@ -433,182 +452,33 @@ const { user: productSettings } = useProductSettings();
   const toggleFilter = (tag: string) =>
     setActiveFilters((p) => (p.includes(tag) ? p.filter((t) => t !== tag) : [...p, tag]));
 
-  // Execute semantic search via backend API
-  const legacyDoSearch = async (searchQuery?: string) => {
-    // Ensure queryToUse is a string
-    let queryToUse = typeof searchQuery === 'string' ? searchQuery : (typeof query === 'string' ? query : '');
-    
-    console.log('🔍 [SEARCH START] Executing semantic search - Query: "%s", Workspace: %s', queryToUse, workspaceId);
-    
-    if (!queryToUse.trim()) {
-      console.warn('⚠️ [VALIDATION] Query is empty');
-      setError('Please enter a search query');
-      setIsSearching(false);
-      return;
-    }
-    
-    if (!workspaceId || !canUseSearch) {
-      console.warn('⚠️ [VALIDATION] Workspace context not loaded');
-      setError('Workspace is not loaded. Please try again.');
-      setIsSearching(false);
-      return;
-    }
-    
-    // Ensure isSearching is set to true BEFORE async call
-    setIsSearching(true);
-    setError(null);
-    setQueryResults(null);  // Clear previous results to signal new search
-    
-    try {
-      console.debug('📡 [API CALL] Calling api.query() at', new Date().toISOString());
-      const result = await api.query(queryToUse, workspaceId);
-      console.log('✅ [SEARCH SUCCESS] Got %d results - Confidence: %d', result.sources?.length || 0, result.confidence);
-      
-      setQueryResults({
-        query_id: result.query_id,
-        answer_id: result.answer_id,
-        answer: result.answer,
-        confidence: result.confidence,
-        confidence_factors: result.confidence_factors || {
-          similarity_avg: 0,
-          document_diversity: 0,
-          source_coverage: 0,
-        },
-        sources: result.sources,
-        model_used: result.model_used,
-        tokens_used: result.tokens_used,
-        response_time_ms: result.response_time_ms,
-      });
-    } catch (err) {
-      let errorMsg = 'Search failed. Please try again.';
-      
-      if (err instanceof Error) {
-        const msg = err.message.toLowerCase();
-        if (msg.includes('503') || msg.includes('unavailable')) {
-          errorMsg = 'Embedding service is currently unavailable. Please try again in a few moments.';
-        } else if (msg.includes('timeout') && msg.includes('120000')) {
-          errorMsg = 'The query took too long to process. This might indicate the backend services are slow or overwhelmed. Please try again or simplify your query.';
-        } else if (msg.includes('timeout')) {
-          errorMsg = 'The search request timed out. Try rephrasing your query or uploading more specific documents.';
-        } else if (msg.includes('429')) {
-          errorMsg = 'Too many requests. Please wait a moment and try again.';
-        } else if (msg.includes('no documents') || msg.includes('no results')) {
-          errorMsg = 'No matching documents found. Try uploading more documents or use different keywords.';
-        } else if (msg.includes('network')) {
-          errorMsg = 'Network error. Check your connection and try again.';
-        } else if (msg.includes('validation')) {
-          errorMsg = 'Request validation failed. Please check your input and try again.';
-        } else {
-          errorMsg = err.message;
-        }
-      }
-      
-      console.error('❌ [SEARCH FAILED] Search error:', errorMsg, err);
-      setError(errorMsg);
-      setQueryResults(null);  // Clear any partial results
-    } finally {
-      console.debug('🏁 [SEARCH END] Search completed');
-      setIsSearching(false);
-    }
-  };
-
-  const doSearch = async (searchQuery?: string) => {
-    const queryToUse =
-      typeof searchQuery === 'string' ? searchQuery : (typeof query === 'string' ? query : '');
-
-    if (!queryToUse.trim()) {
-      setError('Please enter a search query');
-      setIsSearching(false);
-      return;
-    }
-
-    if (!workspaceId || !canUseSearch) {
-      setError('Workspace is not loaded. Please try again.');
-      setIsSearching(false);
-      return;
-    }
-
-    setIsSearching(true);
-    setError(null);
+  const resetSearch = () => {
+    request.current?.abort();
+    request.current = null;
+    setMatches(null);
+    setAnswer(null);
+    setValidationError(null);
     setSelectedResult(null);
-    setSemanticResults([]);
-    setSearchLogId(null);
-    setQueryResults(null);
     setAnswerFeedbackDraft(createFeedbackDraftState());
     setResultFeedbackDrafts({});
     setShowStep7Format(false);
+  };
 
-    try {
-      const [searchResult, answerResult] = await Promise.allSettled([
-        api.search(queryToUse, workspaceId, { limit: defaultSearchTopK }),
-        api.query(queryToUse, workspaceId, { limit: defaultSearchTopK }),
-      ]);
-
-      const partialErrors: string[] = [];
-
-      if (searchResult.status === 'fulfilled') {
-        const semanticPayload = searchResult.value as SemanticSearchResponsePayload;
-        setSemanticResults(semanticPayload.results);
-        setSearchLogId(semanticPayload.search_log_id ?? null);
-      } else {
-        partialErrors.push('Semantic search is unavailable right now.');
-      }
-
-      if (answerResult.status === 'fulfilled') {
-        const result = answerResult.value;
-        setQueryResults({
-          query_id: result.query_id,
-          answer_id: result.answer_id,
-          answer: result.answer,
-          confidence: result.confidence,
-          confidence_factors: result.confidence_factors || {
-            similarity_avg: 0,
-            document_diversity: 0,
-            source_coverage: 0,
-          },
-          sources: result.sources,
-          model_used: result.model_used,
-          tokens_used: result.tokens_used,
-          response_time_ms: result.response_time_ms,
-        });
-      } else {
-        partialErrors.push('Grounded answer generation is unavailable right now.');
-      }
-
-      if (searchResult.status === 'rejected' && answerResult.status === 'rejected') {
-        throw searchResult.reason || answerResult.reason;
-      }
-
-      setError(partialErrors.length ? partialErrors.join(' ') : null);
-    } catch (err) {
-      let errorMsg = 'Search failed. Please try again.';
-
-      if (err instanceof Error) {
-        const msg = err.message.toLowerCase();
-        if (msg.includes('503') || msg.includes('unavailable')) {
-          errorMsg = 'Embedding service is currently unavailable. Please try again in a few moments.';
-        } else if (msg.includes('timeout')) {
-          errorMsg = 'The search request timed out. Try rephrasing your query or uploading more specific documents.';
-        } else if (msg.includes('429')) {
-          errorMsg = 'Too many requests. Please wait a moment and try again.';
-        } else if (msg.includes('no documents') || msg.includes('no results')) {
-          errorMsg = 'No matching documents found. Try uploading more documents or use different keywords.';
-        } else if (msg.includes('network')) {
-          errorMsg = 'Network error. Check your connection and try again.';
-        } else if (msg.includes('validation')) {
-          errorMsg = 'Request validation failed. Please check your input and try again.';
-        } else {
-          errorMsg = err.message;
-        }
-      }
-
-      setError(errorMsg);
-      setSemanticResults([]);
-      setSearchLogId(null);
-      setQueryResults(null);
-    } finally {
-      setIsSearching(false);
+  const doSearch = (searchQuery = query) => {
+    resetSearch();
+    const text = searchQuery.trim();
+    if (!text || !workspaceId || !canUseSearch) {
+      setValidationError(!text ? 'Please enter a search query' : 'Workspace is not available.');
+      return;
     }
+
+    const controller = new AbortController();
+    request.current = controller;
+    const options = { limit: defaultSearchTopK, signal: controller.signal };
+    void loadSearchPart<SemanticSearchResponsePayload>(controller.signal,
+      () => api.search(text, workspaceId, options), setMatches);
+    void loadSearchPart<QueryResult>(controller.signal,
+      () => api.query(text, workspaceId, options), setAnswer);
   };
 
   const handleOpenSearchResult = async (result: SearchDisplayResult) => {
@@ -645,6 +515,7 @@ const { user: productSettings } = useProductSettings();
   });
 
   useEffect(() => {
+    if (waitingForMatches) return;
     let cancelled = false;
     const loadFeedbackForCurrentSearch = async () => {
       if (!queryResults?.answer_id) {
@@ -695,7 +566,7 @@ const { user: productSettings } = useProductSettings();
     return () => {
       cancelled = true;
     };
-  }, [queryResults?.answer_id, queryResults?.query_id, searchLogId]);
+  }, [queryResults?.answer_id, queryResults?.query_id, searchLogId, waitingForMatches]);
 
   if (workspaceId && !canUseSearch) {
     return (
@@ -708,11 +579,13 @@ const { user: productSettings } = useProductSettings();
   }
 
   const submitFeedback = async (targetKind: 'answer' | 'result', targetResultId?: string) => {
+    const submission = request.current;
     const scopedResultId = targetKind === 'result' ? targetResultId || '' : '';
     const draft = targetKind === 'answer' ? answerFeedbackDraft : getResultFeedbackDraft(scopedResultId);
     const patchDraft = (
       updater: Partial<FeedbackDraftState> | ((current: FeedbackDraftState) => FeedbackDraftState),
     ) => {
+      if (submission !== request.current || submission?.signal.aborted) return;
       if (targetKind === 'answer') {
         patchAnswerFeedbackDraft(updater);
         return;
@@ -743,7 +616,7 @@ const { user: productSettings } = useProductSettings();
         target_result_id: targetResultId,
         search_log_id: searchLogId || undefined,
         query_id: queryResults.query_id,
-        query_text: query,
+        query_text: query.trim(),
         rating_value: ratingForSemanticFeedback(draft.feedbackType),
         reason_code: (draft.feedbackReason || undefined) as FeedbackReasonCode | undefined,
         comment: draft.feedbackComment || undefined,
@@ -755,7 +628,7 @@ const { user: productSettings } = useProductSettings();
           sources: queryResults.sources,
         },
         retrieval_diagnostics: {
-          top_k: 10,
+          top_k: defaultSearchTopK,
           workspace_id: workspaceId,
           source_count: semanticResults.length,
         },
@@ -826,6 +699,7 @@ const { user: productSettings } = useProductSettings();
     targetResultId?: string;
     compact?: boolean;
   }) => {
+    if (!queryResults?.answer_id || waitingForMatches) return null;
     const needsReason = Boolean(draft.feedbackType && requiresReasonForSemanticFeedback(draft.feedbackType));
     const savedFeedback = draft.submitted
       ? `${SEMANTIC_FEEDBACK_TYPE_LABELS[draft.submitted.feedbackType]}${draft.submitted.reasonCode ? ` - ${draft.submitted.reasonCode}` : ''}`
@@ -1049,7 +923,7 @@ const { user: productSettings } = useProductSettings();
         <Search size={15} color={TT.inkMuted} style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
         <input
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { resetSearch(); setQuery(e.target.value); }}
           onKeyDown={(e) => e.key === 'Enter' && doSearch()}
           placeholder="Ask anything about your knowledge base..."
           style={{
@@ -1102,7 +976,7 @@ const { user: productSettings } = useProductSettings();
               onClick={async () => {
                 setQuery(q);
                 // Call doSearch with the query directly to avoid state timing issues
-                await doSearch(q);
+                doSearch(q);
               }}
               style={{
                 height: 28, padding: '0 12px',
@@ -1220,17 +1094,8 @@ const { user: productSettings } = useProductSettings();
       )}
 
       {/* ── Results ──────────────────────────────────────────────── */}
-      <AnimatePresence mode="wait">
-        {isSearching ? (
-          <motion.div key="searching" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '80px 0' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <div style={{ width: 24, height: 24, borderRadius: '50%', border: `2px solid ${TT.yolk}`, borderTopColor: 'transparent', animation: 'spin 0.6s linear infinite' }} />
-              <span style={{ fontSize: 10.5, letterSpacing: '0.08em', textTransform: 'uppercase', color: TT.inkMuted }}>Searching with AI...</span>
-            </div>
-            <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-          </motion.div>
-        ) : query ? (
+      <AnimatePresence mode="sync">
+        {matches || answer || validationError ? (
           <motion.div key="results" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
             {error && (
               <div style={{ background: 'rgba(255,69,69,0.1)', border: '1px solid rgba(255,69,69,0.3)', borderRadius: 3, padding: '12px 16px', marginBottom: 16, color: TT.error, fontSize: 11, fontFamily: TT.fontMono }}>
@@ -1238,10 +1103,16 @@ const { user: productSettings } = useProductSettings();
               </div>
             )}
             
+            {(waitingForMatches || waitingForAnswer) && (
+              <div role="status" style={{ marginBottom: 12, color: TT.inkMuted, fontSize: 12 }}>
+                {waitingForMatches && waitingForAnswer ? 'Searching and preparing an answer…'
+                  : waitingForMatches ? 'Searching for matches…' : 'Preparing an answer…'}
+              </div>
+            )}
             {/* Result count row */}
              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
                <span style={{ fontSize: 10.5, letterSpacing: '0.05em', textTransform: 'uppercase', color: TT.inkMuted }}>
-                 <span style={{ color: TT.snow }}>{filteredResults.length}</span> results
+                   {matches?.status === 'ready' && <><span style={{ color: TT.snow }}>{filteredResults.length}</span> results</>}
                  {showSimilarityEvidence && searchConfidence !== null && ` • Search confidence: ${searchConfidence}%`}
               </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1293,7 +1164,7 @@ const { user: productSettings } = useProductSettings();
                </div>
              )}
 
-             {filteredResults.length === 0 && !error ? (
+             {matches?.status === 'ready' && filteredResults.length === 0 ? (
                <div style={{ textAlign: 'center', padding: '60px 0' }}>
                  <Lightbulb size={36} color={TT.inkMid} style={{ margin: '0 auto 16px' }} />
                 <div style={{ fontFamily: TT.fontDisplay, fontSize: 24, letterSpacing: '0.06em', color: TT.snow, marginBottom: 8 }}>NO STRONG MATCHES</div>

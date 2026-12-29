@@ -1596,6 +1596,7 @@ class ApiClient {
     workspaceId: string,
     options?: {
       limit?: number;
+      signal?: AbortSignal;
       filters?: {
         tags?: string[];
         date_from?: string;
@@ -1623,7 +1624,7 @@ class ApiClient {
       queryParams.append('source_type', options.filters.source_type);
     }
 
-    return this.request(`/search/semantic?${queryParams.toString()}`);
+    return this.request(`/search/semantic?${queryParams.toString()}`, { signal: options?.signal });
   }
 
   async logSearchClick(
